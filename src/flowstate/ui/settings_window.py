@@ -450,7 +450,9 @@ class SettingsWindow(QDialog):
         refresh()
         self._permission_timer = QTimer(self)
         self._permission_timer.setInterval(1000)
-        self._permission_timer.timeout.connect(refresh)
+        # Each check is a call into macOS privacy services on the UI thread:
+        # only while the window is actually on screen.
+        self._permission_timer.timeout.connect(lambda: refresh() if self.isVisible() else None)
         self._permission_timer.start()
         return _card(*widgets)
 

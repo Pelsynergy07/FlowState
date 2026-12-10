@@ -85,7 +85,7 @@ def open_path(path) -> None:
 
 def drag_modifier_token() -> str:
     """Modifier held while dragging a screenshot region: Ctrl on Windows,
-    Option on macOS (Control+click is a right-click there)."""
+    Shift on macOS (Control+click is a right-click there)."""
     return backend().DRAG_MODIFIER_TOKEN
 
 

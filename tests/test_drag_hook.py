@@ -5,6 +5,12 @@ from pynput import mouse
 from flowstate.capture.drag_hook import DragCaptureHook
 
 
+def _settle(hook):
+    """on_region runs on its own thread, off the mouse tap."""
+    if hook._capture_thread is not None:
+        hook._capture_thread.join(timeout=2)
+
+
 class _Recorder:
     def __init__(self):
         self.regions = []
@@ -20,6 +26,7 @@ def test_ctrl_drag_reports_normalized_region():
     with patch("flowstate.capture.drag_hook._ctrl_held", return_value=True):
         hook._on_click(100, 200, mouse.Button.left, True)
     hook._on_click(300, 250, mouse.Button.left, False)
+    _settle(hook)
 
     assert recorder.regions == [(100, 200, 300, 250)]
 
@@ -31,6 +38,7 @@ def test_drag_without_ctrl_is_ignored():
     with patch("flowstate.capture.drag_hook._ctrl_held", return_value=False):
         hook._on_click(100, 200, mouse.Button.left, True)
     hook._on_click(300, 250, mouse.Button.left, False)
+    _settle(hook)
 
     assert recorder.regions == []
 
@@ -42,6 +50,7 @@ def test_reversed_drag_direction_still_normalizes():
     with patch("flowstate.capture.drag_hook._ctrl_held", return_value=True):
         hook._on_click(300, 250, mouse.Button.left, True)
     hook._on_click(100, 200, mouse.Button.left, False)
+    _settle(hook)
 
     assert recorder.regions == [(100, 200, 300, 250)]
 
@@ -53,6 +62,7 @@ def test_tiny_drag_below_threshold_is_ignored():
     with patch("flowstate.capture.drag_hook._ctrl_held", return_value=True):
         hook._on_click(100, 100, mouse.Button.left, True)
     hook._on_click(102, 101, mouse.Button.left, False)
+    _settle(hook)
 
     assert recorder.regions == []
 
@@ -64,6 +74,7 @@ def test_right_click_is_ignored():
     with patch("flowstate.capture.drag_hook._ctrl_held", return_value=True):
         hook._on_click(100, 100, mouse.Button.right, True)
     hook._on_click(300, 300, mouse.Button.right, False)
+    _settle(hook)
 
     assert recorder.regions == []
 
@@ -74,6 +85,7 @@ def test_release_without_matching_ctrl_press_is_ignored():
 
     # A left-click release with no prior Ctrl-held press recorded.
     hook._on_click(300, 250, mouse.Button.left, False)
+    _settle(hook)
 
     assert recorder.regions == []
 

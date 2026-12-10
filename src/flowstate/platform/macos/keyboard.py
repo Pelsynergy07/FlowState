@@ -15,8 +15,9 @@ how to grant access and call start() again.
 from __future__ import annotations
 
 import logging
-import threading
 from typing import Callable
+
+from ._tap import EventTap
 
 logger = logging.getLogger("flowstate.hotkeys")
 
@@ -72,98 +73,56 @@ def modifier_is_down(keycode: int, flags: int) -> bool | None:
 
 class KeyboardHook:
     """Delivers (tokens, is_down) for every physical key event and swallows
-    the event when on_event returns True. Runs its own CFRunLoop thread."""
+    the event when on_event returns True. Runs its own run-loop thread."""
 
     def __init__(self, on_event: Callable[[set[str], bool], bool]):
         self._on_event = on_event
-        self._thread: threading.Thread | None = None
-        self._run_loop = None
-        self._tap = None
-        self._ready = threading.Event()
+        self._tap: EventTap | None = None
         self.failed = False
 
     def start(self) -> None:
-        self.failed = False
-        self._ready.clear()
-        self._thread = threading.Thread(target=self._run, name="FlowStateEventTap", daemon=True)
-        self._thread.start()
-        # Report a missing permission synchronously, so callers can show it.
-        self._ready.wait(timeout=2)
-
-    def stop(self) -> None:
-        import Quartz
-
-        if self._tap is not None:
-            Quartz.CGEventTapEnable(self._tap, False)
-        if self._run_loop is not None:
-            Quartz.CFRunLoopStop(self._run_loop)
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-        self._thread = None
-        self._run_loop = None
-        self._tap = None
-
-    def _callback(self, proxy, event_type, event, refcon):
-        import Quartz
-
-        if event_type in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
-            # macOS turns a slow tap off; turn it straight back on.
-            if self._tap is not None:
-                Quartz.CGEventTapEnable(self._tap, True)
-            return event
-        try:
-            if Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData) == INJECTED_EVENT_MARKER:
-                return event
-            keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
-            if event_type == Quartz.kCGEventFlagsChanged:
-                down = modifier_is_down(keycode, Quartz.CGEventGetFlags(event))
-                if down is None:
-                    return event  # Caps Lock and other non-shortcut modifiers
-            elif event_type == Quartz.kCGEventKeyDown:
-                down = True
-            elif event_type == Quartz.kCGEventKeyUp:
-                down = False
-            else:
-                return event
-            tokens = keycode_to_tokens(keycode)
-            if tokens and self._on_event(tokens, down):
-                return None  # swallowed: part of an active FlowState shortcut
-        except Exception:
-            logger.error("Event tap callback raised", exc_info=True)
-        return event
-
-    def _run(self) -> None:
         import Quartz
 
         mask = (Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
                 | Quartz.CGEventMaskBit(Quartz.kCGEventKeyUp)
                 | Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged))
-        try:
-            self._tap = Quartz.CGEventTapCreate(
-                Quartz.kCGSessionEventTap,
-                Quartz.kCGHeadInsertEventTap,
-                Quartz.kCGEventTapOptionDefault,
-                mask,
-                self._callback,
-                None,
-            )
-        except Exception:
-            logger.error("Could not create the keyboard event tap", exc_info=True)
-            self._tap = None
-        if self._tap is None:
+        self._tap = EventTap(mask, self._handle, listen_only=False, name="FlowStateEventTap")
+        self._tap.start()
+        self.failed = self._tap.failed
+        if self.failed:
             logger.warning("Keyboard shortcuts need Accessibility and Input Monitoring access "
                            "(System Settings > Privacy & Security).")
-            self.failed = True
-            self._ready.set()
-            return
-        source = Quartz.CFMachPortCreateRunLoopSource(None, self._tap, 0)
-        self._run_loop = Quartz.CFRunLoopGetCurrent()
-        Quartz.CFRunLoopAddSource(self._run_loop, source, Quartz.kCFRunLoopCommonModes)
-        Quartz.CGEventTapEnable(self._tap, True)
-        logger.info("Keyboard event tap installed")
-        self._ready.set()
-        Quartz.CFRunLoopRun()
-        logger.info("Keyboard event tap removed")
+        else:
+            logger.info("Keyboard event tap installed")
+
+    def stop(self) -> None:
+        if self._tap is not None:
+            self._tap.stop()
+            self._tap = None
+            logger.info("Keyboard event tap removed")
+
+    def _handle(self, event_type, event):
+        # Runs for every key press on the Mac while the WindowServer waits:
+        # keep it short.
+        import Quartz
+
+        if Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData) == INJECTED_EVENT_MARKER:
+            return event
+        keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+        if event_type == Quartz.kCGEventFlagsChanged:
+            down = modifier_is_down(keycode, Quartz.CGEventGetFlags(event))
+            if down is None:
+                return event  # Caps Lock and other non-shortcut modifiers
+        elif event_type == Quartz.kCGEventKeyDown:
+            down = True
+        elif event_type == Quartz.kCGEventKeyUp:
+            down = False
+        else:
+            return event
+        tokens = keycode_to_tokens(keycode)
+        if tokens and self._on_event(tokens, down):
+            return None  # swallowed: part of an active FlowState shortcut
+        return event
 
 
 def modifier_held(token: str) -> bool:

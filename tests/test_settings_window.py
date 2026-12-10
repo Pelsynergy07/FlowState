@@ -62,3 +62,31 @@ def test_settings_window_header_no_stamp_no_100_percent(qapp):
     assert dlg._header_download_btn.isHidden()
 
     dlg.close()
+
+
+def test_hidden_settings_window_stops_polling_permissions(qapp, monkeypatch):
+    # Closed windows used to keep asking macOS about every privacy permission
+    # once a second for as long as FlowState ran.
+    from PySide6.QtTest import QTest
+
+    from flowstate import platform
+    from flowstate.platform import permissions
+
+    if not platform.supports("permissions_page"):
+        pytest.skip("no permissions page on this platform")
+    checks = []
+    fake = permissions.Permission(
+        id="mic", title="Microphone", why="to hear you", required=True,
+        check=lambda: checks.append(1) or True, request=lambda: None, settings_url="x-apple.systempreferences:",
+    )
+    monkeypatch.setattr(permissions, "all_permissions", lambda: [fake])
+    dlg = SettingsWindow(config_store=ConfigStore())
+    built = len(checks)
+
+    QTest.qWait(1300)
+    assert len(checks) == built  # hidden: no polling
+
+    dlg.show()
+    QTest.qWait(1300)
+    assert len(checks) > built  # on screen: kept current
+    dlg.close()

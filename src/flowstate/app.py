@@ -30,6 +30,7 @@ from .capture.gesture import Sensitivity
 from .capture.mouse_hook import GestureMouseHook
 from .capture.screenshot import capture_monitor_at
 from .config import ConfigStore
+from .diagnostics import stall_watch
 from .hotkeys.manager import HotkeyManager
 from .inject.focus import get_foreground_window, get_window_title, restore_foreground_window
 from .inject.paste import paste_transcript
@@ -360,7 +361,8 @@ class RecordingController:
 
     def stop_recording(self) -> None:
         try:
-            self._finish_recording()
+            with stall_watch("Stopping the recording", 8):
+                self._finish_recording()
         except Exception as exc:
             self._recover_recording_error(exc)
 
@@ -413,6 +415,18 @@ class RecordingController:
         captured_images: list[Path],
         capture_offsets: list[float],
         streaming: StreamingDictation | None = None,
+    ) -> None:
+        with stall_watch("Transcribing and pasting", 30):
+            self._transcribe_and_paste(wav_path, session, current_hwnd, captured_images, capture_offsets, streaming)
+
+    def _transcribe_and_paste(
+        self,
+        wav_path: Path,
+        session: Session,
+        current_hwnd: int | None,
+        captured_images: list[Path],
+        capture_offsets: list[float],
+        streaming: StreamingDictation | None,
     ) -> None:
         started = time.monotonic()
         raw_text = ""

@@ -17,10 +17,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +38,17 @@ HELPER_NAME = "FlowStateParakeet"
 SAMPLE_RATE = 16000
 _MIN_SECONDS = 1.0  # the recognizer rejects shorter audio
 _SENTENCE_END = (".", "?", "!")
+# The helper normally answers in a fraction of a second. If it stops
+# answering (a wedged Neural Engine request, a stuck CoreML load), waiting
+# forever would leave the recording "processing" until FlowState is
+# force-quit, so it is killed and started fresh instead.
+STARTUP_TIMEOUT_SECONDS = 180.0  # the first CoreML compile after install is slow
+REQUEST_TIMEOUT_SECONDS = 15.0
+REQUEST_TIMEOUT_PER_AUDIO_SECOND = 0.5
+
+
+class HelperTimeout(RuntimeError):
+    pass
 
 
 def helper_path() -> Path | None:
@@ -133,6 +146,25 @@ def _write_wav(samples, path: Path) -> None:
         out.writeframes((pcm * 32767).astype(np.int16).tobytes())
 
 
+def _read_wav(path: Path):
+    """A WAV FlowState wrote (16-bit PCM, any rate) as float32 mono at
+    SAMPLE_RATE. The recorder falls back to the device's own rate when it
+    refuses 16 kHz."""
+    import numpy as np
+
+    with wave.open(str(path), "rb") as audio:
+        rate = audio.getframerate()
+        channels = audio.getnchannels()
+        frames = audio.readframes(audio.getnframes())
+    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+    if rate != SAMPLE_RATE and len(samples):
+        positions = np.arange(int(len(samples) * SAMPLE_RATE / rate)) * (rate / SAMPLE_RATE)
+        samples = np.interp(positions, np.arange(len(samples)), samples).astype(np.float32)
+    return samples
+
+
 def _wav_seconds(path: Path) -> float:
     try:
         with wave.open(str(path), "rb") as audio:
@@ -141,11 +173,21 @@ def _wav_seconds(path: Path) -> float:
         return _MIN_SECONDS
 
 
+def _pump(proc: subprocess.Popen, replies: queue.Queue) -> None:
+    try:
+        for line in proc.stdout:
+            replies.put(line)
+    except (OSError, ValueError):
+        pass
+    replies.put(None)
+
+
 class ParakeetModel:
     def __init__(self, model_dir: Path):
         self._model_dir = model_dir
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
+        self._replies: queue.Queue | None = None
         self._next_id = 0
         self._log = None
         with self._lock:
@@ -157,30 +199,49 @@ class ParakeetModel:
             raise RuntimeError("The Parakeet speech helper is missing from this FlowState build")
         from .. import paths
 
+        if self._log is not None:
+            self._log.close()
         self._log = open(paths.logs_dir() / "parakeet-helper.log", "a", encoding="utf-8")
         self._proc = subprocess.Popen(
             [str(helper), str(self._model_dir)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
             text=True, bufsize=1,
         )
-        ready = self._read()
+        # Replies are read on their own thread so a helper that stops
+        # answering can be timed out (a blocking readline can't be).
+        self._replies = queue.Queue()
+        threading.Thread(target=_pump, args=(self._proc, self._replies),
+                         name="FlowStateParakeetReader", daemon=True).start()
+        try:
+            ready = self._read(STARTUP_TIMEOUT_SECONDS)
+        except Exception:
+            self._kill()
+            raise
         if not ready.get("ready"):
             self.close()
             raise RuntimeError(f"Parakeet helper did not start: {ready}")
         logger.info("Parakeet helper ready in %.1fs", ready.get("load_seconds", 0.0))
 
-    def _read(self) -> dict:
+    def _read(self, timeout: float, request_id: int | None = None) -> dict:
+        deadline = time.monotonic() + timeout
         while True:
-            line = self._proc.stdout.readline()
-            if not line:
+            remaining = deadline - time.monotonic()
+            try:
+                line = self._replies.get(timeout=max(0.0, remaining))
+            except queue.Empty:
+                raise HelperTimeout(f"The Parakeet speech helper did not answer within {timeout:.0f}s") from None
+            if line is None:
                 raise RuntimeError("The Parakeet speech helper stopped; see logs/parakeet-helper.log")
             try:
                 reply = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if request_id is not None and reply.get("id", request_id) != request_id:
+                continue  # a late answer to an earlier request
             return reply
 
     def _request(self, wav_path: Path) -> dict:
+        timeout = REQUEST_TIMEOUT_SECONDS + REQUEST_TIMEOUT_PER_AUDIO_SECOND * _wav_seconds(wav_path)
         with self._lock:
             for attempt in (1, 2):
                 try:
@@ -189,12 +250,13 @@ class ParakeetModel:
                     self._next_id += 1
                     self._proc.stdin.write(json.dumps({"id": self._next_id, "path": str(wav_path)}) + "\n")
                     self._proc.stdin.flush()
-                    reply = self._read()
+                    reply = self._read(timeout, self._next_id)
                 except (BrokenPipeError, OSError, RuntimeError):
                     if attempt == 2:
+                        self._kill()
                         raise
                     logger.warning("Parakeet helper failed; restarting it once", exc_info=True)
-                    self.close()
+                    self._kill()
                     continue
                 if "error" in reply:
                     raise RuntimeError(f"Parakeet could not transcribe this audio: {reply['error']}")
@@ -211,9 +273,7 @@ class ParakeetModel:
         else:
             samples = audio
             if isinstance(audio, (str, Path)):
-                from faster_whisper.audio import decode_audio
-
-                samples = decode_audio(str(audio), sampling_rate=SAMPLE_RATE)
+                samples = _read_wav(Path(audio))
             with tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "short.wav"
                 _write_wav(samples, path)
@@ -224,6 +284,16 @@ class ParakeetModel:
         if not segments and reply.get("text", "").strip():
             segments = [Segment(0.0, float(duration), reply["text"].strip())]
         return iter(segments), Info(language="en", duration=float(duration))
+
+    def _kill(self) -> None:
+        """End a helper that may be wedged, without waiting on it."""
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=2)
+            except Exception:
+                pass
+            self._proc = None
 
     def close(self) -> None:
         if self._proc is not None:

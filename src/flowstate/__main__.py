@@ -154,9 +154,15 @@ def main() -> int:
                 on_update_requested=start_update,
                 update_info=current_update_info,
             )
-            def _on_closed():
+            def _on_closed(_result=None, dialog=settings_dlg):
                 nonlocal settings_dlg
                 tray.refresh_recent_sessions()
+                # A closed window is rebuilt on the next open, so free this
+                # one: kept alive, its timers polled history and macOS
+                # permissions every second for as long as FlowState ran.
+                if settings_dlg is dialog:
+                    settings_dlg = None
+                dialog.deleteLater()
             settings_dlg.finished.connect(_on_closed)
             settings_dlg.history_cleared.connect(tray.refresh_recent_sessions)
             settings_dlg.update_checked.connect(_handle_update_checked)
