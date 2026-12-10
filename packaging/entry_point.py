@@ -60,7 +60,7 @@ if "--verify-runtime" in sys.argv:
     # Every platform adapter module must be bundled (they load by name).
     from flowstate import platform as fs_platform
     import flowstate.app  # noqa: F401  (pulls in the whole recording flow)
-    for part in ("keyboard", "clipboard", "focus", "window", "system"):
+    for part in ("keyboard", "mouse", "clipboard", "focus", "window", "system"):
         fs_platform.adapter(part)
     from flowstate import __version__
     (root / "runtime-check.json").write_text(json.dumps({"version": __version__, "qt": qVersion(),

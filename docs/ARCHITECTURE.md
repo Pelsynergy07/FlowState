@@ -50,6 +50,7 @@ Each adapter package (`platform/windows`, `platform/macos`,
 |---|---|
 | `__init__` | `CAPABILITIES`, `DEFAULT_TOGGLE`, `DEFAULT_PUSH_TO_TALK`, `DRAG_MODIFIER_TOKEN`, `KNOWN_SHORTCUT_CONFLICTS`, `open_path()` |
 | `keyboard` | `KeyboardHook(on_event)` with `start()`, `stop()`, `failed`; `modifier_held(token)`. Reports keys as shared tokens: `ctrl_l`, `ctrl`, `alt_r`, `shift`, `cmd`, `space`, `a`–`z`, `0`–`9` |
+| `mouse` | `MouseHook(on_click, on_move, swallow_press, moves)` with `start()`, `stop()`. Buttons are `"left"`, `"right"`, `"other"`; `swallow_press()` may keep a capture drag from the app underneath (macOS) |
 | `clipboard` | `save_clipboard`, `set_clipboard_text`, `set_clipboard_image`, `restore_clipboard`, `send_paste_shortcut`, optional `PASTE_SETTLE_SECONDS` |
 | `focus` | `get_foreground_window`, `get_window_title`, `restore_foreground_window` (an opaque handle: HWND on Windows, process id on macOS) |
 | `window` | `make_overlay(widget, click_through, exclude_from_capture)`, `bring_to_front(widget)`, `global_to_logical(x, y)` |
