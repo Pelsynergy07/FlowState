@@ -43,6 +43,7 @@ _SENTENCE_END = (".", "?", "!")
 # forever would leave the recording "processing" until FlowState is
 # force-quit, so it is killed and started fresh instead.
 STARTUP_TIMEOUT_SECONDS = 180.0  # the first CoreML compile after install is slow
+RESTART_TIMEOUT_SECONDS = 30.0  # once it has run, macOS keeps the compiled model
 REQUEST_TIMEOUT_SECONDS = 15.0
 REQUEST_TIMEOUT_PER_AUDIO_SECOND = 0.5
 
@@ -190,6 +191,7 @@ class ParakeetModel:
         self._replies: queue.Queue | None = None
         self._next_id = 0
         self._log = None
+        self._has_run = False
         with self._lock:
             self._start()
 
@@ -213,13 +215,14 @@ class ParakeetModel:
         threading.Thread(target=_pump, args=(self._proc, self._replies),
                          name="FlowStateParakeetReader", daemon=True).start()
         try:
-            ready = self._read(STARTUP_TIMEOUT_SECONDS)
+            ready = self._read(RESTART_TIMEOUT_SECONDS if self._has_run else STARTUP_TIMEOUT_SECONDS)
         except Exception:
             self._kill()
             raise
         if not ready.get("ready"):
             self.close()
             raise RuntimeError(f"Parakeet helper did not start: {ready}")
+        self._has_run = True
         logger.info("Parakeet helper ready in %.1fs", ready.get("load_seconds", 0.0))
 
     def _read(self, timeout: float, request_id: int | None = None) -> dict:

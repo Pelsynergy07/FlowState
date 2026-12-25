@@ -24,6 +24,9 @@ LOOKAHEAD_SECONDS = 4.0
 LIVE_BUDGET_SECONDS = 8.0
 # Stop-to-text target, leaving headroom for pasting within five seconds.
 FINISH_BUDGET_SECONDS = 4.0
+# A live section covers at most 20 seconds of speech. One that takes longer
+# than this has hung; the complete recording is transcribed instead.
+LIVE_SECTION_TIMEOUT_SECONDS = 120.0
 # A live section being formatted when the user stops may finish if quick.
 STOP_GRACE_SECONDS = 1.0
 _SENTENCE_END = re.compile(r"[.!?][\"')\]]*$")
@@ -49,8 +52,8 @@ class _StopDeadline:
 
 
 class StreamingDictation:
-    def __init__(self, recorder, engine, pipeline, folder: Path):
-        self._recorder = recorder
+    def __init__(self, recording, engine, pipeline, folder: Path):
+        self._recording = recording  # anything with snapshot_audio(), e.g. a PcmBuffer
         self._engine = engine
         self._pipeline = pipeline
         self._folder = folder
@@ -63,9 +66,11 @@ class StreamingDictation:
         # Whether the last section ended at a sentence break or pause.
         self._clean_cut = True
         self._error: Exception | None = None
+        self._running = False
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
+        self._running = True
         self._thread.start()
 
     def stop_capture(self) -> None:
@@ -82,13 +87,15 @@ class StreamingDictation:
             while not self._stop.wait(0.25):
                 end = self._cursor + STEP_SECONDS + LOOKAHEAD_SECONDS
                 begin = self._window_begin()
-                audio, rate = self._recorder.snapshot_audio(begin, end)
+                audio, rate = self._recording.snapshot_audio(begin, end)
                 if len(audio) / rate + 0.01 < end - begin:
                     continue
                 self._process(audio, rate, begin, self._cursor + STEP_SECONDS, budget=LIVE_BUDGET_SECONDS)
         except Exception as exc:
             self._error = exc
             logger.warning("Live processing failed; full recording will be recovered at stop", exc_info=True)
+        finally:
+            self._running = False
 
     def _process(self, audio, rate: int, begin: float, cutoff: float, *, budget: float, final: bool = False,
                  deadline: float | None = None) -> None:
@@ -217,8 +224,11 @@ class StreamingDictation:
     def finish(self, wav_path: Path) -> tuple[list[tuple[float, float, str]], str]:
         started = time.monotonic()
         self.stop_capture()
-        self._thread.join()
+        self._thread.join(LIVE_SECTION_TIMEOUT_SECONDS)
         waited = time.monotonic() - started
+        if self._running:
+            logger.error("The live section is still running after %.0fs; transcribing the complete recording", waited)
+            return self._recover(wav_path)
         if self._error is not None:
             # Never deliver a partial prefix after any failed live window.
             return self._recover(wav_path)

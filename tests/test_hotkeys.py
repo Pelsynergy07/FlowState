@@ -354,7 +354,7 @@ def test_bindings_do_not_conflict_when_keys_are_disjoint():
     assert not bindings_conflict("ctrl+shift+space", "shift_r")
 
 
-def test_reset_active_mode():
+def test_a_recording_ended_another_way_ends_hands_free_mode():
     recorder = _Recorder()
     mgr = _manager(recorder, toggle="ctrl+shift+space")
 
@@ -364,5 +364,35 @@ def test_reset_active_mode():
     assert recorder.toggle_count == 1
     assert mgr._active_mode == "toggle"
 
-    mgr.reset_active_mode()
+    mgr.sync(None)
     assert mgr._active_mode is None
+
+
+def test_a_recording_started_from_the_menu_is_ended_by_the_shortcut():
+    recorder = _Recorder()
+    mgr = _manager(recorder, toggle="ctrl+shift+space")
+    mgr.sync("toggle")
+    for key in (CTRL_L, SHIFT_L, SPACE):
+        _down(mgr, key)
+    assert recorder.toggle_count == 1
+    assert mgr._active_mode is None  # off, so push-to-talk works again
+
+
+def test_sync_never_forgets_a_held_push_to_talk_key():
+    # The previous dictation finishing while the key is held used to clear
+    # the mode: letting go was then missed and the microphone stayed on.
+    recorder = _Recorder()
+    mgr = _manager(recorder, ptt="alt_r")
+    _down(mgr, ALT_R)
+    mgr.sync(None)
+    _up(mgr, ALT_R)
+    assert (recorder.ptt_start_count, recorder.ptt_stop_count) == (1, 1)
+
+
+def test_sync_waits_for_key_presses_that_are_still_queued():
+    recorder = _Recorder()
+    mgr = _manager(recorder, toggle="ctrl+shift+space")
+    mgr._active_mode = "toggle"  # already set by the press in the queue
+    mgr._event_queue.put(lambda: None)
+    mgr.sync(None)
+    assert mgr._active_mode == "toggle"

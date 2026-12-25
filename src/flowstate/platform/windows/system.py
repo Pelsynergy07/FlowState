@@ -7,6 +7,7 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 
 logger = logging.getLogger("flowstate.platform")
 
@@ -29,17 +30,24 @@ def configure_qt_application(app) -> None:
     """Nothing to adjust on Windows."""
 
 
-def acquire_single_instance_lock():
+def acquire_single_instance_lock(wait_seconds: float = 0.0):
     """Best-effort single-instance guard via a named mutex. Returns the
-    mutex handle on success, or None if another instance already holds it."""
+    mutex handle on success, or None if another instance already holds it.
+    wait_seconds gives a FlowState that is still quitting time to let go."""
     import win32api
     import win32event
     import winerror
 
-    mutex = win32event.CreateMutex(None, False, _MUTEX_NAME)
-    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
-        return None
-    return mutex
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        mutex = win32event.CreateMutex(None, False, _MUTEX_NAME)
+        if win32api.GetLastError() != winerror.ERROR_ALREADY_EXISTS:
+            return mutex
+        # Our own handle would keep the mutex alive after the other exits.
+        win32api.CloseHandle(mutex)
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.2)
 
 
 def allow_other_instance_to_take_focus() -> None:
@@ -83,12 +91,12 @@ def set_launch_at_login(enabled: bool) -> None:
 
 
 def spawn_relaunch() -> None:
-    """Starts a new FlowState a moment after this process exits."""
+    """Starts a new FlowState, which waits for this process to exit."""
     exe = sys.executable
     if getattr(sys, "frozen", False):
-        cmd = f'ping 127.0.0.1 -n 2 > nul & start "" "{exe}"'
+        cmd = f'ping 127.0.0.1 -n 2 > nul & start "" "{exe}" --relaunched'
     else:
-        cmd = f'ping 127.0.0.1 -n 2 > nul & start "" "{exe}" -m flowstate'
+        cmd = f'ping 127.0.0.1 -n 2 > nul & start "" "{exe}" -m flowstate --relaunched'
     subprocess.Popen(
         cmd,
         shell=True,
@@ -129,6 +137,18 @@ def microphone_access_blocked() -> bool:
         except OSError:
             continue
     return False
+
+
+def microphone_access() -> str:
+    return "denied" if microphone_access_blocked() else "granted"
+
+
+def microphone_problem() -> str | None:
+    """Why recording can't start, for the user, or None."""
+    if microphone_access_blocked():
+        return ("Windows is blocking the microphone for desktop apps. Turn it on in Settings > "
+                "Privacy & security > Microphone.")
+    return None
 
 
 MICROPHONE_SETTINGS_URL = "ms-settings:privacy-microphone"

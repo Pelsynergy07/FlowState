@@ -9,12 +9,34 @@ is still running after `seconds`, so the next report says exactly where.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import traceback
 from contextlib import contextmanager
 
 logger = logging.getLogger("flowstate.diagnostics")
+
+_exit_deadline: threading.Timer | None = None
+
+
+def exit_within(seconds: float) -> None:
+    """Quitting must end in the process being gone. Something that will not
+    let go (an audio driver, a model unloading) used to leave FlowState
+    running without a window, which also blocked it from being reopened."""
+    global _exit_deadline
+    if _exit_deadline is not None:
+        return
+
+    def force() -> None:
+        logger.error("FlowState did not finish quitting within %.0fs; ending it. Thread stacks follow\n%s",
+                     seconds, thread_stacks())
+        logging.shutdown()
+        os._exit(0)
+
+    _exit_deadline = threading.Timer(seconds, force)
+    _exit_deadline.daemon = True
+    _exit_deadline.start()
 
 
 def thread_stacks() -> str:

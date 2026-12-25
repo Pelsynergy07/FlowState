@@ -148,39 +148,26 @@ def test_engine_load_cooldown_allows_retry(monkeypatch):
     assert len(calls) == 2
 
 
-def test_app_apply_config_change_updates_microphone(tmp_path):
+def test_a_microphone_chosen_in_settings_is_used_from_the_next_recording(tmp_path, fake_microphone):
     store = ConfigStore(path=tmp_path / "config.json")
     controller = RecordingController(config_store=store)
 
-    fake_device = MagicMock()
-    fake_device.name = "USB Mic Pro"
-    fake_device.index = 7
+    store.config.general.microphone_device = "USB Mic Pro"
+    controller.apply_config_change()
+    assert fake_microphone.calls == []  # nothing audio-related on the settings window's thread
 
-    with patch("flowstate.app.list_input_devices", return_value=[fake_device]):
-        store.config.general.microphone_device = "USB Mic Pro"
-        controller.apply_config_change()
-        assert controller._recorder._device_index == 7
+    controller._recorder.start()
+    assert fake_microphone.calls == [("open", "USB Mic Pro")]
 
 
-def test_app_processing_flag_blocks_new_recording():
-    controller = RecordingController()
-    controller._processing = True
-
-    controller.start_recording()
-    assert not controller.is_recording
-
-
-def test_app_switch_microphone_terminates_and_recreates_recorder(tmp_path):
-    store = ConfigStore(path=tmp_path / "config.json")
-    controller = RecordingController(config_store=store)
-
-    fake_device = MagicMock()
-    fake_device.name = "Studio Condenser Mic"
-    fake_device.index = 9
-
-    with patch("flowstate.app.list_input_devices", return_value=[fake_device]):
-        controller.switch_microphone("Studio Condenser Mic")
-        assert controller._recorder._device_index == 9
+def test_changing_the_microphone_keeps_a_recording_in_progress(tmp_path, fake_microphone):
+    controller = RecordingController(config_store=ConfigStore(path=tmp_path / "config.json"))
+    controller._recorder.start()
+    controller._recording = True
+    controller.switch_microphone("Studio Condenser Mic")
+    assert controller.is_recording
+    assert fake_microphone.calls == [("open", None)]
+    assert controller._recorder.device_name == "Studio Condenser Mic"
 
 
 def test_hud_processing_state_timer(qapp):
@@ -191,6 +178,33 @@ def test_hud_processing_state_timer(qapp):
     assert hud._timer.isActive()
     hud.hide_recording()
     assert not hud._timer.isActive()
+
+
+def test_hud_shows_what_is_still_going_on_when_a_dictation_ends(qapp):
+    from flowstate.ui.hud import RecordingHUD
+    hud = RecordingHUD()
+    hud.show_recording()
+    hud.settle(recording=True, processing=False)  # the one before it was just pasted
+    assert hud._state == "recording" and hud.isVisible()
+    hud.settle(recording=False, processing=True)
+    assert hud._state == "processing"
+    hud.show_notice("No speech detected")
+    hud.settle(recording=False, processing=False)
+    assert hud._state == "notice" and hud.isVisible()  # used to vanish at once
+    hud.show_processing()
+    hud.settle(recording=False, processing=False)
+    assert not hud.isVisible()
+
+
+def test_long_notices_fit_in_the_recording_bar(qapp):
+    from flowstate.ui.hud import RecordingHUD
+    hud = RecordingHUD()
+    hud.show_notice("short")
+    short = hud.height()
+    hud.show_notice("FlowState isn't allowed to use the microphone. Turn it on in System Settings > "
+                    "Privacy & Security > Microphone, then dictate again." * 2)
+    assert hud.height() > short
+    hud.hide_recording()
 
 
 def test_old_notice_does_not_hide_a_new_recording(qapp):

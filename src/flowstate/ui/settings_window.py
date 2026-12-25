@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, paths, platform
-from ..audio.devices import list_input_devices
+from ..audio.microphone import list_input_devices
 from ..config import ConfigStore
 from ..hotkeys.manager import bindings_conflict
 from ..session.store import list_sessions, purge_all_sessions
@@ -268,7 +268,6 @@ class SettingsWindow(QDialog):
 
     def showEvent(self, event) -> None:
         self._refresh_greeting()
-        self._refresh_history_list()
         super().showEvent(event)
         if self._on_update_requested is not None:
             self._manual_check_updates()
@@ -290,7 +289,7 @@ class SettingsWindow(QDialog):
 
     @Slot()
     def _poll_history(self) -> None:
-        if not self.isVisible() or self.tabs.tabText(self.tabs.currentIndex()) != "History":
+        if not self._history_shown():
             return
         # Only rebuild for changes no other refresh has shown yet; a rebuild
         # resets the reader's scroll position.
@@ -302,9 +301,14 @@ class SettingsWindow(QDialog):
         if self.tabs.tabText(index) == "History":
             self._refresh_history_list()
 
+    def _history_shown(self) -> bool:
+        return self.isVisible() and self.tabs.tabText(self.tabs.currentIndex()) == "History"
+
     @Slot()
     def refresh_history(self) -> None:
-        if self.isVisible():
+        """Rebuilding means up to 30 text editors, so only while they can be
+        seen; selecting the tab builds the current list."""
+        if self._history_shown():
             self._refresh_history_list()
 
     def _restart_app(self) -> None:
@@ -328,6 +332,7 @@ class SettingsWindow(QDialog):
         if reply != QMessageBox.Yes:
             return
         paths.first_run_flag_path().unlink(missing_ok=True)
+        paths.setup_progress_path().unlink(missing_ok=True)
         self._restart_app()
 
     def paintEvent(self, event):
@@ -335,7 +340,7 @@ class SettingsWindow(QDialog):
         paint_paper_background(painter, self.rect())
 
     def bring_to_front(self) -> None:
-        self._refresh_history_list()
+        self.refresh_history()
         self.setWindowState(self.windowState() & ~Qt.WindowMinimized | Qt.WindowActive)
         self.show()
         self.raise_()
@@ -348,7 +353,6 @@ class SettingsWindow(QDialog):
 
     def _build_general_tab(self) -> QWidget:
         cfg = self.config_store.config.general
-        self._initial_mic = cfg.microphone_device
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 20, 4, 8)
@@ -373,13 +377,6 @@ class SettingsWindow(QDialog):
         self.mic_status_lbl.setProperty("role", "muted")
         mic_meta_row.addWidget(self.mic_status_lbl, 1)
 
-        self._mic_restart_btn = QPushButton("Restart to reset audio")
-        self._mic_restart_btn.setProperty("role", "secondary")
-        self._mic_restart_btn.setStyleSheet(f"font-family: {FONT_FAMILY_MONO}; font-size: 10px; font-weight: 800; padding: 4px 10px;")
-        self._mic_restart_btn.clicked.connect(self._restart_app)
-        self._mic_restart_btn.hide()
-        mic_meta_row.addWidget(self._mic_restart_btn)
-
         layout.addWidget(_card(_eyebrow("Microphone"), self.mic_combo, mic_meta_widget))
 
         if platform.supports("permissions_page"):
@@ -394,10 +391,8 @@ class SettingsWindow(QDialog):
 
     def _build_permissions_card(self) -> QFrame:
         """macOS privacy permissions, each with its state and a button to fix it."""
-        from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices
-
         from ..platform.permissions import all_permissions
+        from .ask_permission import ask_for
 
         rows = []
         awaiting: set[str] = set()  # sent to System Settings; come back once on
@@ -408,30 +403,34 @@ class SettingsWindow(QDialog):
             line.setContentsMargins(0, 0, 0, 0)
             label = QLabel()
             label.setWordWrap(True)
-            fix = QPushButton("Open settings")
+            fix = QPushButton("Turn on")
             fix.setProperty("role", "secondary")
 
             def _fix(_checked=False, p=permission):
                 if not p.granted():
                     awaiting.add(p.id)
-                try:
-                    p.request()
-                except Exception:
-                    pass
-                if not p.granted():
-                    QDesktopServices.openUrl(QUrl(p.settings_url))
+                    help_line.setText(ask_for(p))
+                if p.needs_restart:
+                    restart.show()
 
             fix.clicked.connect(_fix)
             line.addWidget(label, 1)
             line.addWidget(fix)
             widgets.append(row)
-            rows.append((permission, label, fix))
-        widgets.append(_muted("Switch FlowState on in System Settings; this window comes back by itself."))
+            rows.append((permission, label, fix, row))
+        help_line = _muted("Turn on what you need; this window comes back by itself.")
+        restart = QPushButton("Restart FlowState")
+        restart.setProperty("role", "secondary")
+        restart.setToolTip("macOS applies Screen Recording once FlowState has restarted.")
+        restart.clicked.connect(self._restart_app)
+        restart.hide()
+        widgets += [help_line, restart]
 
         def refresh() -> None:
             came_back = False
-            for permission, label, fix in rows:
+            for permission, label, fix, row in rows:
                 granted = permission.granted()
+                row.setVisible(permission.needed())
                 if granted and permission.id in awaiting:
                     awaiting.discard(permission.id)
                     came_back = True
@@ -464,14 +463,7 @@ class SettingsWindow(QDialog):
             self._controller.switch_microphone(new_mic)
         elif self._on_applied:
             self._on_applied()
-        if new_mic != self._initial_mic:
-            self._mic_restart_btn.show()
-            self.mic_status_lbl.setText("● Audio source changed. Restart to reset device stream.")
-            self.mic_status_lbl.setStyleSheet("color: #b05a00; font-weight: 700; font-size: 11px;")
-        else:
-            self._mic_restart_btn.hide()
-            self.mic_status_lbl.setText(f"Uses your selected {platform.name()} audio input")
-            self.mic_status_lbl.setProperty("role", "muted")
+        self.mic_status_lbl.setText("Used from your next dictation on")
 
 
     # -- Shortcuts --------------------------------------------------------
@@ -707,8 +699,6 @@ class SettingsWindow(QDialog):
 
         self._history_scroll.setWidget(self._history_content)
         layout.addWidget(self._history_scroll, 1)
-
-        self._refresh_history_list()
         return page
 
     def _purge_history(self) -> None:

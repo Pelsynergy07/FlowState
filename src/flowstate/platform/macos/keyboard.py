@@ -6,9 +6,8 @@ events that belong to a FlowState shortcut, letting everything else
 through untouched.
 
 macOS only creates the tap once the user has allowed FlowState under
-Privacy & Security > Accessibility (and Input Monitoring). Until then
-CGEventTapCreate returns NULL; `failed` is set and the app keeps
-working without global shortcuts, while onboarding and Settings show
+Privacy & Security > Accessibility. Until then `failed` is set and the app
+keeps working without global shortcuts, while onboarding and Settings show
 how to grant access and call start() again.
 """
 
@@ -20,6 +19,9 @@ from typing import Callable
 from ._tap import EventTap
 
 logger = logging.getLogger("flowstate.hotkeys")
+
+# True once macOS refused the shortcuts although Accessibility is allowed.
+tap_refused = False
 
 # Marks key events FlowState posts itself (the Cmd+V in clipboard.py), so
 # the tap can ignore them like Windows' LLKHF_INJECTED flag.
@@ -81,17 +83,27 @@ class KeyboardHook:
         self.failed = False
 
     def start(self) -> None:
+        global tap_refused
+
         import Quartz
 
+        from .permissions import accessibility_granted
+
+        if not accessibility_granted():
+            # Trying anyway can make macOS interrupt with its own message
+            # before the user has reached the step that explains it.
+            self.failed = True
+            logger.warning("Keyboard shortcuts need Accessibility access "
+                           "(System Settings > Privacy & Security).")
+            return
         mask = (Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
                 | Quartz.CGEventMaskBit(Quartz.kCGEventKeyUp)
                 | Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged))
         self._tap = EventTap(mask, self._handle, listen_only=False, name="FlowStateEventTap")
         self._tap.start()
-        self.failed = self._tap.failed
+        self.failed = tap_refused = self._tap.failed
         if self.failed:
-            logger.warning("Keyboard shortcuts need Accessibility and Input Monitoring access "
-                           "(System Settings > Privacy & Security).")
+            logger.warning("macOS refused the keyboard shortcuts although Accessibility is allowed.")
         else:
             logger.info("Keyboard event tap installed")
 

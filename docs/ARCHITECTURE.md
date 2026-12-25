@@ -16,6 +16,7 @@ a feature built once reaches every platform.
 │    single instance, login item, sounds, permissions             │
 ├───────────────────────────────────────────────────────────────┤
 │ 2. Engines             src/flowstate/asr, src/flowstate/text/llm│  chosen per hardware
+│    microphone: audio/ (its own process on macOS)                │
 │    speech: faster-whisper (CUDA/CPU), Parakeet (Neural Engine), │
 │    Whisper on MLX; formatter: Qwen 1.5B (CUDA, Metal, CPU)      │
 ├───────────────────────────────────────────────────────────────┤
@@ -54,14 +55,49 @@ Each adapter package (`platform/windows`, `platform/macos`,
 | `clipboard` | `save_clipboard`, `set_clipboard_text`, `set_clipboard_image`, `restore_clipboard`, `send_paste_shortcut`, optional `PASTE_SETTLE_SECONDS` |
 | `focus` | `get_foreground_window`, `get_window_title`, `restore_foreground_window` (an opaque handle: HWND on Windows, process id on macOS) |
 | `window` | `make_overlay(widget, click_through, exclude_from_capture)`, `bring_to_front(widget)`, `global_to_logical(x, y)` |
-| `system` | `prepare_process`, `configure_qt_application`, `acquire_single_instance_lock`, `set_launch_at_login`, `autostart_command`, `spawn_relaunch`, `play_tone`, `microphone_access_blocked`, `MICROPHONE_SETTINGS_URL`, `cpu_name` |
+| `system` | `prepare_process`, `configure_qt_application`, `acquire_single_instance_lock(wait_seconds)`, `set_launch_at_login`, `autostart_command`, `spawn_relaunch`, `play_tone`, `microphone_access()` (`"granted"`, `"denied"`, `"undetermined"`), `microphone_problem()` (why recording can't start, or None), `cpu_name` |
 
 `platform/permissions.py` turns OS privacy permissions into a list of
-`Permission(id, title, why, required, check, request, settings_url)`, which
-onboarding and Settings render as one checklist on any OS.
+`Permission(id, title, why, required, check, request, settings_url, …)`, which
+onboarding and Settings render as one checklist on any OS. `needed()` hides a
+permission this machine doesn't ask for, `needs_restart` marks one that only
+counts after a restart, and `ask()` does what "Turn on" should do.
+
+**macOS permission lists.** macOS ties a permission to an app's signature.
+Releases are signed with FlowState's own certificate
+(`packaging/macos_signing.sh`), so an update counts as the same app and keeps
+its permissions. Versions up to 1.0.8 had no certificate: every update was a new
+app to macOS, the old entry stayed in the list, its switch did nothing, and the
+new build was not added next to it. `platform/macos/permissions.py` therefore
+removes FlowState's own old entry (`tccutil reset <service>
+com.pelsynergy.flowstate`) and checks again, which lists this build, switched
+off. Never start a second copy of the packaged app normally: it could clear the
+installed app's permissions too. The `--verify-*` flags are safe.
 
 `platform/generic` is the minimal template for a new adapter: the app
 starts and dictation lands on the clipboard, with no global shortcuts.
+
+## Threads and processes: nothing may wait forever
+
+Everything that talks to the OS can block, so each part has one place where it
+runs and a limit on how long others wait for it.
+
+| Part | Where it runs | If it hangs |
+|---|---|---|
+| Windows and menus | Qt main thread; never records, transcribes or lists microphones itself (`controller.request_start/stop/toggle`) | |
+| Keyboard | The hook's own thread; it only queues key presses | Windows: the hook is renewed every 30 s |
+| Starting and stopping a recording | The hotkey worker (`hotkeys/manager.py`) | `stall_watch` logs every thread |
+| Microphone, macOS | A small process (`audio/mic_worker.py`, `FlowState --microphone`) | Killed and restarted within the same key press; audio so far is already in FlowState |
+| Microphone, elsewhere | A thread per recording (`ThreadMicrophone`) | Abandoned; the next recording gets a new one |
+| Transcribing and pasting | One thread per recording, in order | Bounded waits in `streaming.py` and `asr/parakeet_backend.py` |
+| Quitting | `controller.stop()` | `exit_within()` ends the process |
+
+Audio streams always set a block size (20 ms). Left to choose, macOS uses
+15-sample buffers and calls Python over 1,000 times a second.
+
+**Memory.** The formatting model takes over 1 GB on Mac and CPU machines. It is
+unloaded after three idle minutes and loaded again while the user speaks
+(`SmartFormatter.wake()`), which takes about half a second.
 
 ## Models per platform
 

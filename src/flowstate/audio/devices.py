@@ -9,20 +9,16 @@ duplicate host APIs and can resolve to one that doesn't actually work.
 WASAPI is the modern Windows audio API and has exactly one entry per
 physical device, so filtering to it gives a clean list and a default
 that's actually consistent with what's shown.
+
+These functions talk to PortAudio directly, so only capture.py's callers
+use them. The UI asks microphone.py, which never blocks on the audio system.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import sounddevice as sd
 
-
-@dataclass(frozen=True)
-class InputDevice:
-    index: int
-    name: str
-    default_samplerate: float
+from .capture import InputDevice
 
 
 def _wasapi_index() -> int | None:
@@ -46,6 +42,16 @@ def list_input_devices() -> list[InputDevice]:
             continue
         result.append(InputDevice(index=i, name=d["name"], default_samplerate=d["default_samplerate"]))
     return result
+
+
+def find_input_device(name: str | None) -> InputDevice | None:
+    """The microphone with this name, or the system default when none is
+    chosen or the chosen one is not connected right now."""
+    if name:
+        for device in list_input_devices():
+            if device.name == name:
+                return device
+    return default_input_device()
 
 
 def default_input_device() -> InputDevice | None:

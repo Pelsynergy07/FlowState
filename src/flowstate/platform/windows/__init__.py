@@ -18,6 +18,7 @@ CAPABILITIES = {
     "launch_at_login": True,
     "self_update": True,
     "permissions_page": False,
+    "microphone_process": False,
 }
 
 DRAG_MODIFIER_TOKEN = "ctrl"

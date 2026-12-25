@@ -1,88 +1,20 @@
-"""The stop -> transcribe path must never wait forever: a microphone that
-will not stop or a speech helper that stops answering used to leave
-FlowState "processing" until it was force-quit."""
+"""The stop -> transcribe path must never wait forever: a speech helper that
+stops answering used to leave FlowState "processing" until it was force-quit.
+The microphone's side of this is in test_microphone.py."""
 
-import json
 import logging
+import os
+import subprocess
 import sys
 import threading
 import time
 import wave
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from flowstate.audio import recorder as recorder_module
-from flowstate.audio.recorder import Recorder
 from flowstate.diagnostics import stall_watch
-
-
-class _StuckStream:
-    def __init__(self):
-        self.release = threading.Event()
-
-    def stop(self):
-        self.release.wait(10)
-
-    def close(self):
-        pass
-
-
-def test_microphone_that_will_not_stop_does_not_block_saving(tmp_path, monkeypatch):
-    monkeypatch.setattr(recorder_module, "STREAM_STOP_TIMEOUT_SECONDS", 0.2)
-    rec = Recorder()
-    rec._samplerate = 16000
-    stuck = _StuckStream()
-    rec._stream = stuck
-    rec._queue.put(np.ones((1600, 1), dtype=np.int16))
-
-    started = time.monotonic()
-    path = rec.stop_and_save(tmp_path / "audio.wav")
-    stuck.release.set()
-
-    assert time.monotonic() - started < 2
-    with wave.open(str(path), "rb") as audio:
-        assert audio.getnframes() == 1600  # the audio recorded so far is kept
-
-
-def test_abort_with_a_stuck_microphone_returns(monkeypatch):
-    monkeypatch.setattr(recorder_module, "STREAM_STOP_TIMEOUT_SECONDS", 0.2)
-    rec = Recorder()
-    stuck = _StuckStream()
-    rec._stream = stuck
-
-    started = time.monotonic()
-    rec.abort_and_close()
-    stuck.release.set()
-
-    assert time.monotonic() - started < 2
-    assert rec._stream is None
-
-
-def test_stream_errors_still_reach_the_caller(tmp_path):
-    class _Broken:
-        def stop(self):
-            raise OSError("device gone")
-
-        def close(self):
-            pass
-
-    rec = Recorder()
-    rec._samplerate = 16000
-    rec._stream = _Broken()
-    with pytest.raises(OSError):
-        rec.stop_and_save(tmp_path / "audio.wav")
-
-
-def test_an_abandoned_stream_keeps_writing_to_its_own_queue():
-    rec = Recorder()
-    old_queue = rec._queue
-    callback = rec._callback_for(old_queue)
-    rec._queue = recorder_module.queue.Queue()  # what start() does for the next recording
-
-    callback(np.zeros((4, 1), dtype=np.int16), 4, None, None)
-
-    assert old_queue.qsize() == 1 and rec._queue.empty()
 
 
 def test_stall_watch_logs_every_thread_when_a_step_hangs(caplog):
@@ -91,6 +23,39 @@ def test_stall_watch_logs_every_thread_when_a_step_hangs(caplog):
             time.sleep(0.3)
     assert "Stopping the recording has taken over" in caplog.text
     assert "--- thread MainThread ---" in caplog.text
+
+
+def test_a_live_section_that_never_ends_gives_way_to_the_full_recording(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from flowstate import streaming
+
+    monkeypatch.setattr(streaming, "LIVE_SECTION_TIMEOUT_SECONDS", 0.2)
+    release = threading.Event()
+    engine, pipeline, recording = MagicMock(), MagicMock(), MagicMock()
+    recording.snapshot_audio.return_value = (np.zeros((16000 * 14, 1), dtype=np.int16), 16000)
+    engine.transcribe_words.side_effect = lambda *_a, **_k: release.wait(10) and []
+    engine.transcribe_segments.return_value = [(0, 14, "everything that was said")]
+    pipeline.run.side_effect = lambda text, **_k: text
+    live = streaming.StreamingDictation(recording, engine, pipeline, tmp_path)
+    live.start()
+    time.sleep(0.4)
+
+    started = time.monotonic()
+    segments, text = live.finish(tmp_path / "audio.wav")
+    release.set()
+
+    assert time.monotonic() - started < 2
+    assert text == "Everything that was said"
+
+
+def test_quitting_ends_the_process_even_when_something_hangs():
+    code = ("import time\nfrom flowstate.diagnostics import exit_within\n"
+            "exit_within(0.3)\nexit_within(60)\ntime.sleep(30)\n")
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=20,
+                          env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")})
+    assert done.returncode == 0 and time.monotonic() - started < 10
 
 
 def test_stall_watch_is_silent_when_the_step_is_quick(caplog):

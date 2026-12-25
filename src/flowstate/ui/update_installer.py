@@ -8,7 +8,6 @@ fallback rather than leaving the user stuck.
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from pathlib import Path
 
@@ -16,6 +15,7 @@ from PySide6.QtCore import Qt, QThread, QObject, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QProgressBar, QPushButton, QVBoxLayout
 
+from ..diagnostics import exit_within
 from ..update_check import UpdateInfo
 from ..updater import UpdateCancelled, UpdateDownloadError, download_installer, launch_installer_and_exit
 from .theme import build_stylesheet, paint_paper_background
@@ -129,8 +129,9 @@ class UpdateInstallDialog(QDialog):
             self._on_failed(f"Downloaded the update but couldn't start the installer: {exc}")
             return
         self.succeeded = True
+        # The installer waits for this process to be gone.
+        exit_within(8)
         self.accept()
-        QTimer.singleShot(100, lambda: os._exit(0))
 
     def _on_failed(self, message: str) -> None:
         box = QMessageBox(self)

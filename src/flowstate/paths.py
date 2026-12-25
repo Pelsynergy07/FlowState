@@ -58,3 +58,8 @@ def vocabulary_user_path() -> Path:
 
 def first_run_flag_path() -> Path:
     return app_data_dir() / "first_run_complete"
+
+
+def setup_progress_path() -> Path:
+    """The setup step to return to when FlowState restarts during setup."""
+    return app_data_dir() / "setup_step"

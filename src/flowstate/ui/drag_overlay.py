@@ -63,8 +63,17 @@ class DragSelectionOverlay(QWidget):
     def move_to(self, x: int, y: int) -> None:
         if self._start is None:
             return
+        before = self._box()
         self._current = _physical_to_logical(x, y)
-        self.update()
+        # Only what changed: this window covers every screen, and repainting
+        # all of it for each mouse movement made the box trail the pointer.
+        self.update(before.united(self._box()).adjusted(-4, -4, 4, 4))
+
+    def _box(self) -> QRect:
+        origin = self.geometry().topLeft()
+        sx, sy = self._start
+        cx, cy = self._current
+        return QRect(sx - origin.x(), sy - origin.y(), cx - sx, cy - sy).normalized()
 
     def end(self) -> None:
         self._start = None
@@ -74,11 +83,6 @@ class DragSelectionOverlay(QWidget):
     def paintEvent(self, event) -> None:
         if self._start is None or self._current is None:
             return
-        origin = self.geometry().topLeft()
-        sx, sy = self._start
-        cx, cy = self._current
-        rect = QRect(sx - origin.x(), sy - origin.y(), cx - sx, cy - sy).normalized()
-
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
@@ -88,4 +92,4 @@ class DragSelectionOverlay(QWidget):
         pen = QPen(QColor(ACCENT))
         pen.setWidth(2)
         painter.setPen(pen)
-        painter.drawRect(rect)
+        painter.drawRect(self._box())

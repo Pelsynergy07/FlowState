@@ -23,6 +23,8 @@ CAPABILITIES = {
     "launch_at_login": True,
     "self_update": True,
     "permissions_page": True,
+    # Core Audio can block a call forever; see audio/microphone.py.
+    "microphone_process": True,
 }
 
 # Control+click is a right-click on macOS, so screenshot regions are dragged

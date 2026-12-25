@@ -112,9 +112,18 @@ class HotkeyManager:
         self._active_mode = None
         self._toggle_armed = True
 
-    def reset_active_mode(self) -> None:
-        self._active_mode = None
-        self._toggle_armed = True
+    def sync(self, recording_mode: str | None) -> None:
+        """Agree with the controller about a hands-free recording it started
+        or ended some other way (the menu, an error). Skipped while key
+        presses are still queued: they already changed the mode. A held
+        push-to-talk key is left alone: letting go of it clears its state,
+        and forgetting it here would leave the microphone on."""
+        if not self._event_queue.empty():
+            return
+        if recording_mode is None and self._active_mode == "toggle":
+            self._active_mode = None
+        elif recording_mode == "toggle" and self._active_mode is None:
+            self._active_mode = "toggle"
 
     # -- Sequential Worker Thread -----------------------------------------
 
@@ -143,6 +152,10 @@ class HotkeyManager:
                 fn()
             except Exception:
                 logger.error("Hotkey callback raised", exc_info=True)
+
+    def run(self, fn: Callable[[], None]) -> None:
+        """Run fn on the hotkey worker, after everything already queued."""
+        self._dispatch(fn)
 
     def _safe_call(self, fn: Callable[[], None]) -> None:
         """Kept for backward compatibility with tests; delegates to _dispatch."""

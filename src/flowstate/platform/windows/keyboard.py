@@ -29,6 +29,7 @@ WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_QUIT = 0x0012
+WM_TIMER = 0x0113
 LLKHF_EXTENDED = 0x01
 LLKHF_INJECTED = 0x10  # Set by Windows when the event was injected
 
@@ -88,6 +89,28 @@ def vk_to_tokens(vk_code: int, flags: int) -> set[str]:
     return set()
 
 
+# Windows drops a keyboard hook that was too slow a few times, for example
+# while the computer was very busy, and tells nobody: shortcuts were then dead
+# until FlowState was restarted. So the hook is renewed regularly.
+_RENEW_MS = 30_000
+
+
+def _user32():
+    """user32 with the hook functions' types declared. Without them ctypes
+    passes and returns 32-bit integers, which cuts 64-bit handles and the
+    pointer that is handed on to the next program's hook."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.HINSTANCE, wintypes.DWORD]
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    return user32
+
+
 class KeyboardHook:
     """Delivers (tokens, is_down) for every physical key event and blocks the
     event when on_event returns True. Runs its own message-loop thread."""
@@ -113,10 +136,9 @@ class KeyboardHook:
         self._thread_id = None
 
     def _run(self) -> None:
-        user32 = ctypes.windll.user32
+        user32 = _user32()
         kernel32 = ctypes.windll.kernel32
-        lresult = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
-        hookproc_type = ctypes.WINFUNCTYPE(lresult, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        hookproc_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
         class KBDLLHOOKSTRUCT(ctypes.Structure):
             _fields_ = [
@@ -127,8 +149,6 @@ class KeyboardHook:
                 ("dwExtraInfo", ctypes.c_void_p),
             ]
 
-        hook_handle_box: list = [None]
-
         def _proc(n_code, w_param, l_param):
             if n_code == 0:  # HC_ACTION
                 kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
@@ -136,7 +156,7 @@ class KeyboardHook:
                 # simulated Ctrl+V). They pollute the pressed state and
                 # can cause spurious toggle fires.
                 if kb.flags & LLKHF_INJECTED:
-                    return user32.CallNextHookEx(hook_handle_box[0], n_code, w_param, l_param)
+                    return user32.CallNextHookEx(self._hook_handle, n_code, w_param, l_param)
                 tokens = vk_to_tokens(kb.vkCode, kb.flags)
                 suppress = False
                 try:
@@ -148,13 +168,13 @@ class KeyboardHook:
                     logger.error("Keyboard hook callback raised", exc_info=True)
                 if suppress:
                     return 1
-            return user32.CallNextHookEx(hook_handle_box[0], n_code, w_param, l_param)
+            return user32.CallNextHookEx(self._hook_handle, n_code, w_param, l_param)
 
         self._hook_proc = hookproc_type(_proc)
-        hook_handle_box[0] = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, None, 0)
-        self._hook_handle = hook_handle_box[0]
+        install = lambda: user32.SetWindowsHookExW(WH_KEYBOARD_LL, ctypes.cast(self._hook_proc, ctypes.c_void_p), None, 0)
+        self._hook_handle = install()
         if not self._hook_handle:
-            logger.error("Failed to install keyboard hook: %s", ctypes.WinError())
+            logger.error("Failed to install keyboard hook: %s", ctypes.WinError(ctypes.get_last_error()))
             self._hook_proc = None
             self.failed = True
             return
@@ -162,8 +182,17 @@ class KeyboardHook:
         self._thread_id = kernel32.GetCurrentThreadId()
         logger.info("Keyboard hook installed")
 
+        user32.SetTimer(None, 0, _RENEW_MS, None)
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_TIMER:
+                # Both hooks belong to this thread, so no key press can
+                # arrive between these calls and be seen twice or missed.
+                renewed = install()
+                if renewed:
+                    user32.UnhookWindowsHookEx(self._hook_handle)
+                    self._hook_handle = renewed
+                continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 

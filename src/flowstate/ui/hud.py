@@ -9,8 +9,8 @@ from __future__ import annotations
 import math
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .. import platform
@@ -111,8 +111,21 @@ class RecordingHUD(QWidget):
             self._timer.start(_METER_UPDATE_MS)
         self.update()
 
+    def settle(self, recording: bool, processing: bool) -> None:
+        """A dictation ended. Show what is still going on: another recording
+        may have started meanwhile, or another one may still be processed."""
+        if recording:
+            return
+        if processing:
+            if self._state != "processing":
+                self.show_processing()
+        elif self._state != "notice":  # a notice hides itself
+            self.hide_recording()
+
     def show_notice(self, message: str = "No speech detected (check mic)", duration_ms: int = 2500) -> None:
-        self.resize(380, 66)
+        text = QFontMetrics(make_font(FONT_FAMILY_MONO, 8)).boundingRect(
+            QRect(0, 0, 380 - 82, 400), int(Qt.AlignLeft | Qt.TextWordWrap), message)
+        self.resize(380, max(66, text.height() + 30))
         self._state = "notice"
         self._notice_message = message
         self._timer.stop()

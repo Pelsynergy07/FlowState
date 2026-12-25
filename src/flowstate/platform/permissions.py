@@ -8,6 +8,8 @@ from typing import Callable
 
 from . import IS_MACOS, IS_WINDOWS
 
+ASKED_BY_SYSTEM = "asked"
+
 
 @dataclass(frozen=True)
 class Permission:
@@ -18,12 +20,23 @@ class Permission:
     check: Callable[[], bool]
     request: Callable[[], object]
     settings_url: str
+    # False hides it: this Mac turned out not to need it.
+    needed: Callable[[], bool] = lambda: True
+    # Granting it only takes effect once FlowState has been restarted.
+    needs_restart: bool = False
 
     def granted(self) -> bool:
         try:
             return bool(self.check())
         except Exception:
             return False
+
+    def ask(self) -> str:
+        """Take the user to where they can allow this. Returns the page to
+        open, or "" when the system is already showing its own message."""
+        if self.granted():
+            return ""
+        return "" if self.request() == ASKED_BY_SYSTEM else self.settings_url
 
 
 def all_permissions() -> list[Permission]:
@@ -46,5 +59,15 @@ def all_permissions() -> list[Permission]:
     return []
 
 
+def list_app() -> None:
+    """Make sure FlowState is on the system's permission list, so the user
+    only has to switch it on. Silent; meant for startup."""
+    if IS_MACOS:
+        from .macos.permissions import accessibility_granted, list_accessibility
+
+        if not accessibility_granted():
+            list_accessibility()
+
+
 def missing_required() -> list[Permission]:
-    return [p for p in all_permissions() if p.required and not p.granted()]
+    return [p for p in all_permissions() if p.required and p.needed() and not p.granted()]

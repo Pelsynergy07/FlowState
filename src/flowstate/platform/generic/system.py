@@ -6,7 +6,6 @@ import subprocess
 import sys
 
 _lock = None
-MICROPHONE_SETTINGS_URL = ""
 
 
 def prepare_process() -> None:
@@ -17,7 +16,7 @@ def configure_qt_application(app) -> None:
     pass
 
 
-def acquire_single_instance_lock():
+def acquire_single_instance_lock(wait_seconds: float = 0.0):
     global _lock
     from PySide6.QtCore import QLockFile
 
@@ -25,7 +24,7 @@ def acquire_single_instance_lock():
 
     lock = QLockFile(str(paths.app_data_dir() / "flowstate.lock"))
     lock.setStaleLockTime(0)
-    if not lock.tryLock(200):
+    if not lock.tryLock(max(200, int(wait_seconds * 1000))):
         return None
     _lock = lock
     return lock
@@ -44,15 +43,19 @@ def set_launch_at_login(enabled: bool) -> None:
 
 
 def spawn_relaunch() -> None:
-    subprocess.Popen(["/bin/sh", "-c", f'sleep 1; "{sys.executable}" -m flowstate'], start_new_session=True)
+    subprocess.Popen(["/bin/sh", "-c", f'sleep 0.3; "{sys.executable}" -m flowstate --relaunched'], start_new_session=True)
 
 
 def play_tone(frequency: int, duration_ms: int) -> None:
     pass
 
 
-def microphone_access_blocked() -> bool:
-    return False
+def microphone_access() -> str:
+    return "granted"
+
+
+def microphone_problem() -> str | None:
+    return None
 
 
 def cpu_name() -> str:

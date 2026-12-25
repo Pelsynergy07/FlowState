@@ -29,6 +29,12 @@ class CleanupPipeline:
     def preload(self) -> bool:
         return self._formatter.preload()
 
+    def wake(self) -> None:
+        """A recording started: have the formatting model ready by its end."""
+        wake = getattr(self._formatter, "wake", None)
+        if wake is not None and self.grammar_enabled:
+            wake()
+
     def close(self) -> None:
         close = getattr(self._formatter, "close", None)
         if close is not None:

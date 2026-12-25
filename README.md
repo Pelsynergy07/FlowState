@@ -49,7 +49,7 @@ Grab the standalone setup installer from our latest release:
 * **System Requirements**: macOS 14 Sonoma or later on Apple silicon (M1 or newer).
 * **Speech**: NVIDIA Parakeet v2 on the Apple Neural Engine (English, about 0.1 s per 14-second stretch of speech on an M2 Max). Choose Whisper `large-v3-turbo` (MLX) in **Settings → Model** for other languages.
 * **Formatting**: the same Qwen2.5-1.5B model as Windows, on the Mac's GPU through Metal.
-* **Permissions**: setup walks you through Microphone, Accessibility and Input Monitoring (for shortcuts and pasting), plus Screen Recording if you want screenshots.
+* **Permissions**: setup walks you through Microphone and Accessibility (for shortcuts and pasting), plus Screen Recording if you want screenshots. Click **Turn on**, then flip FlowState's switch in the list that opens. From 1.0.9 on, updates keep these permissions.
 * **Shortcuts**: hold **Right ⌥ Option** to talk, or press **Fn + ⇧ Shift + Space** for hands-free. Drag a screenshot region with **⇧ Shift** held.
 * First download: about 1.6 GB (Parakeet ~460 MB + Qwen ~1.1 GB).
 * The app isn't notarized by Apple yet. The first time you open it, macOS says it "could not verify" FlowState: click **Done**, go to **System Settings → Privacy & Security** and click **Open Anyway**. If that button doesn't appear, run `xattr -dr com.apple.quarantine /Applications/FlowState.app` in Terminal once, then open FlowState again.

@@ -1,11 +1,11 @@
 """Wires every subsystem together into the actual recording flow.
 
-Runs independently of any Qt event loop: hotkeys fire on pynput's own
-listener thread, so the whole pipeline can run (and be smoke-tested) from
+Runs independently of any Qt event loop: shortcuts are handled on the
+hotkey worker thread, so the whole pipeline can run (and be smoke-tested) from
 a plain script with no GUI at all -- signals emitted with nothing
 connected are harmless no-ops. The GUI layer (Phase 6) connects to
 `RecordingController.signals` to update the tray/HUD; because hotkey
-callbacks run on pynput's thread, not the Qt thread, those signals (not
+callbacks run on that worker, not the Qt thread, those signals (not
 direct widget calls) are what make cross-thread UI updates safe -- Qt
 auto-queues a signal emitted from a different thread than its receiver.
 """
@@ -21,8 +21,9 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 
 from .asr.engine import TranscriptionEngine
+from . import platform
 from .audio import cues
-from .audio.devices import default_input_device, list_input_devices
+from .audio.microphone import MicrophoneError, microphone
 from .audio.recorder import Recorder
 from .capture.annotate import draw_circle_highlight, draw_rect_highlight
 from .capture.drag_hook import DragCaptureHook
@@ -43,11 +44,15 @@ from .usage import UsageStore, UsageTracker
 
 logger = logging.getLogger("flowstate.app")
 
+# How long a finished recording waits for the one before it to be pasted.
+_EARLIER_JOB_SECONDS = 60.0
+
 
 class ControllerSignals(QObject):
     recording_started = Signal()
     processing_started = Signal()  # recording stopped, transcription/cleanup running
     recording_finished = Signal(str)  # cleaned transcript
+    settled = Signal()  # a dictation ended, however it went; see is_recording / is_processing
     no_speech_detected = Signal()
     error = Signal(str)
     usage_updated = Signal()
@@ -58,6 +63,20 @@ class ControllerSignals(QObject):
 
 
 class RecordingController:
+    """Threads: start_recording(), stop_recording() and toggle_recording()
+    run on the hotkey worker, one at a time and in the order the keys were
+    pressed. Windows and menus use the request_* versions, which hand the
+    work to that thread, because opening a microphone can take seconds and
+    would freeze them. Each finished recording is transcribed and pasted on
+    a thread of its own, after the one before it, so the next recording can
+    start straight away.
+    """
+
+    _jobs = 0  # recordings being transcribed or pasted
+    _jobs_lock = threading.Lock()
+    _last_job: threading.Event | None = None
+    _stopped = False
+
     def __init__(self, config_store: ConfigStore | None = None):
         self.config_store = config_store or ConfigStore()
         self.signals = ControllerSignals()
@@ -71,7 +90,7 @@ class RecordingController:
             grammar_enabled=cfg.cleanup.grammar_enabled,
             device_preference=cfg.model.compute_device,
         )
-        self._recorder = Recorder(device_index=self._resolve_device_index(cfg.general.microphone_device))
+        self._recorder = Recorder(device_name=cfg.general.microphone_device)
         self._capture_hook: GestureMouseHook | DragCaptureHook | None = None
 
         self._hotkeys = HotkeyManager(
@@ -84,7 +103,6 @@ class RecordingController:
 
         self._recording = False
         self._recording_mode: str | None = None  # None, "toggle", or "ptt"
-        self._processing = False
         self._current_session: Session | None = None
         self._current_hwnd: int | None = None
         self._captured_images: list[Path] = []
@@ -97,26 +115,11 @@ class RecordingController:
             logger.warning("Local usage statistics unavailable", exc_info=True)
             self._usage = None
 
-    @staticmethod
-    def _resolve_device_index(name: str | None) -> int | None:
-        if not name:
-            # No mic explicitly chosen (e.g. a fresh install) -- resolve
-            # the system default explicitly (through WASAPI on Windows)
-            # rather than leaving this None, which would hand PortAudio's
-            # cross-host-API-ambiguous "default" straight to the audio
-            # stream and can silently pick a non-functional device on a
-            # Windows machine with several audio host APIs installed.
-            default = default_input_device()
-            return default.index if default is not None else None
-        for d in list_input_devices():
-            if d.name == name:
-                return d.index
-        return None
-
     def start(self, warmup: bool = True) -> None:
         if self._usage is not None:
             self._usage.start()
         self._hotkeys.start()
+        threading.Thread(target=microphone().prepare, name="FlowStateMicPrepare", daemon=True).start()
         enforce_retention()
         if warmup:
             self.warmup_async()
@@ -140,12 +143,16 @@ class RecordingController:
         self.signals.models_ready.emit(speech_ready)
 
     def stop(self) -> None:
+        """Shut down for good. Safe to call twice."""
+        if self._stopped:
+            return
+        self._stopped = True
         if self._usage is not None:
             self._usage.close()
         self._hotkeys.stop()
         if self._streaming is not None:
             self._streaming.stop_capture()
-        self._recorder.abort_and_close()
+        microphone().shutdown()
         # Unload models before interpreter teardown (Metal requires it, and
         # it ends the Parakeet helper process).
         for unload in (getattr(self._pipeline, "close", None), getattr(self._asr, "close", None)):
@@ -156,26 +163,12 @@ class RecordingController:
                     logger.debug("Model unload failed", exc_info=True)
 
     def switch_microphone(self, device_name: str | None) -> None:
-        """Dynamically switches active microphone device at runtime without requiring restart."""
-        if self._recording:
-            try:
-                self.stop_recording()
-            except Exception:
-                pass
-
-        if self._recorder is not None:
-            self._recorder.abort_and_close()
-
-        try:
-            import sounddevice as sd
-            sd._terminate()
-            sd._initialize()
-        except Exception:
-            pass
-
-        new_device_index = self._resolve_device_index(device_name)
-        self._recorder = Recorder(device_index=new_device_index)
-        logger.info("Microphone switched to: %r (device_index=%s)", device_name, new_device_index)
+        """Use this microphone from the next recording on. One in progress
+        keeps the microphone it started with."""
+        if device_name == self._recorder.device_name:
+            return
+        self._recorder.device_name = device_name
+        logger.info("Microphone switched to: %r", device_name)
 
     def apply_config_change(self) -> None:
         """Re-reads shortcut/cleanup settings from config_store.config."""
@@ -210,7 +203,16 @@ class RecordingController:
 
     @property
     def is_processing(self) -> bool:
-        return self._processing
+        return self._jobs > 0
+
+    def request_start(self, mode: str = "ptt") -> None:
+        self._hotkeys.run(lambda: self.start_recording(mode))
+
+    def request_stop(self) -> None:
+        self._hotkeys.run(self.stop_recording)
+
+    def request_toggle(self) -> None:
+        self._hotkeys.run(self.toggle_recording)
 
     def toggle_recording(self) -> None:
         if self._recording_mode == "toggle":
@@ -222,12 +224,14 @@ class RecordingController:
             self.start_recording(mode="toggle")
 
     def start_recording(self, mode: str = "ptt") -> None:
-        if self._recording or self._processing:
+        if self._recording or self._stopped:
             return
         try:
-            self._begin_recording(mode)
+            with stall_watch("Starting the recording", 10):
+                self._begin_recording(mode)
         except Exception as exc:
             self._recover_recording_error(exc)
+        self._hotkeys.sync(self._recording_mode)
 
     def _recover_recording_error(self, exc: Exception) -> None:
         """Device/file errors must not leave the HUD and hotkeys stuck busy."""
@@ -245,16 +249,26 @@ class RecordingController:
         self._recorder.abort_and_close()
         self._recording = False
         self._recording_mode = None
-        self._processing = False
         self._current_session = None
         self._current_hwnd = None
-        self._hotkeys.reset_active_mode()
+        self._hotkeys.sync(None)
         self.signals.error.emit(str(exc))
+        self.signals.settled.emit()
 
     def _begin_recording(self, mode: str) -> None:
         self._recording = True
         self._recording_mode = mode
         self._current_hwnd = get_foreground_window()
+        problem = platform.adapter("system").microphone_problem()
+        if problem:
+            raise MicrophoneError(problem)
+        # The microphone first: every millisecond before it is on is speech
+        # the user has already started.
+        self._recorder.start()
+        self._recording_start_monotonic = time.monotonic()
+        # Loads the formatting model again if it was put away while idle.
+        self._pipeline.wake()
+
         source_app = get_window_title(self._current_hwnd)
         self._current_session = create_session(source_app=source_app)
         self._captured_images = []
@@ -277,9 +291,8 @@ class RecordingController:
             )
             self._capture_hook.start()
 
-        self._recorder.start()
-        self._recording_start_monotonic = time.monotonic()
-        self._streaming = StreamingDictation(self._recorder, self._asr, self._pipeline, self._current_session.folder)
+        self._streaming = StreamingDictation(self._recorder.buffer, self._asr, self._pipeline,
+                                             self._current_session.folder)
         self._streaming.start()
         logger.info("Recording started (mode: %s, source app: %s)", mode, source_app)
         self.signals.recording_started.emit()
@@ -371,7 +384,6 @@ class RecordingController:
             return
         self._recording = False
         self._recording_mode = None
-        self._processing = True
 
         if self._capture_hook is not None:
             self._capture_hook.stop()
@@ -397,15 +409,32 @@ class RecordingController:
         if streaming is not None:
             streaming.stop_capture()
         self._recorder.stop_and_save(wav_path)
-        self.signals.processing_started.emit()
+        self._hotkeys.sync(None)
 
-        # Run transcription, cleanup, and paste asynchronously on a background
-        # thread so the hotkey worker thread is freed immediately.
+        with self._jobs_lock:
+            self._jobs += 1
+            earlier, done = self._last_job, threading.Event()
+            self._last_job = done
+        self.signals.processing_started.emit()
         threading.Thread(
-            target=self._process_recording,
-            args=(wav_path, session, current_hwnd, captured_images, capture_offsets, streaming),
+            target=self._run_job,
+            args=(earlier, done, wav_path, session, current_hwnd, captured_images, capture_offsets, streaming),
+            name="FlowStateProcessing",
             daemon=True,
         ).start()
+
+    def _run_job(self, earlier: threading.Event | None, done: threading.Event, *recording) -> None:
+        """Transcribe and paste one recording once the one before it has been
+        pasted, so text always lands in the order it was spoken."""
+        try:
+            if earlier is not None and not earlier.wait(_EARLIER_JOB_SECONDS):
+                logger.error("The recording before this one is still being processed; not waiting any longer")
+            self._process_recording(*recording)
+        finally:
+            with self._jobs_lock:
+                self._jobs -= 1
+            done.set()
+            self.signals.settled.emit()
 
     def _process_recording(
         self,
@@ -448,7 +477,6 @@ class RecordingController:
             # formatting or pasting fails. Startup history purging still applies.
             (session.folder / "raw_transcript.txt").write_text(raw_text, encoding="utf-8")
             logger.info("Stop-to-transcript processing: %.2fs (%d words)", time.monotonic() - started, len(raw_text.split()))
-            logger.info("Transcribed: %r", cleaned_text)
 
             final_text = cleaned_text + self._build_capture_references(segments, captured_images, capture_offsets)
 
@@ -487,5 +515,3 @@ class RecordingController:
                     self.signals.usage_updated.emit()
                 except Exception:
                     logger.debug("Could not record usage counters", exc_info=True)
-            self._processing = False
-            self._hotkeys.reset_active_mode()

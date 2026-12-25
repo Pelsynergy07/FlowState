@@ -1,6 +1,7 @@
 import sys
+import threading
 import pytest
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication
 from flowstate.config import ConfigStore
 from flowstate.ui import consent, onboarding
@@ -18,8 +19,9 @@ def qapp():
 @pytest.fixture(autouse=True)
 def quiet_hardware(monkeypatch):
     """No real microphone, GPU probe or analytics key in these tests."""
-    monkeypatch.setattr(onboarding._MicMonitor, "start", lambda self, device: True)
-    monkeypatch.setattr(onboarding, "microphone_access_blocked", lambda: False)
+    monkeypatch.setattr(onboarding._MicMonitor, "start", lambda self, device: None)
+    monkeypatch.setattr(onboarding, "microphone_access", lambda: "granted")
+    monkeypatch.setattr(onboarding, "ask_for", lambda permission: pytest.fail(f"asked for {permission.id}"))
     monkeypatch.setattr(onboarding, "_detect_hardware_summary", lambda: ("Test GPU", "GPU", True, 8))
     monkeypatch.setattr(onboarding, "_missing_download_mb", lambda controller, is_gpu: 3100)
     monkeypatch.setattr("flowstate.usage.analytics_config", lambda: ("phc_test", "https://eu.i.posthog.com"))
@@ -41,13 +43,13 @@ class DummyController:
         self.signals = DummySignals()
         self.calls = []
 
-    def start_recording(self, mode="ptt"):
+    def request_start(self, mode="ptt"):
         self.calls.append(("start", mode))
 
-    def stop_recording(self):
+    def request_stop(self):
         self.calls.append(("stop",))
 
-    def toggle_recording(self):
+    def request_toggle(self):
         self.calls.append(("toggle",))
 
     def set_shortcuts(self, toggle, ptt):
@@ -134,11 +136,128 @@ def test_progress_is_one_continuous_bar(qapp):
 
 
 def test_blocked_microphone_permission_is_explained(qapp, monkeypatch):
-    monkeypatch.setattr(onboarding, "microphone_access_blocked", lambda: True)
+    access = ["denied"]
+    monkeypatch.setattr(onboarding, "microphone_access", lambda: access[0])
+    started = []
+    monkeypatch.setattr(onboarding._MicMonitor, "start", lambda self, device: started.append(device))
     dlg = OnboardingDialog(DummyController())
     go_to(dlg, "microphone")
     assert dlg.mic_permission_card.isVisibleTo(dlg)
+    assert dlg._mic_access_timer.isActive() and not started
+    access[0] = "granted"  # switched on in the system's settings
+    dlg._check_mic_access()
+    assert not dlg.mic_permission_card.isVisibleTo(dlg)
+    assert started == [None] and not dlg._mic_access_timer.isActive()
     dlg.close()
+
+
+def test_microphone_access_is_asked_for_once(qapp, monkeypatch):
+    # Used to ask macOS again every second until the user answered.
+    monkeypatch.setattr(onboarding, "microphone_access", lambda: "undetermined")
+    asked = []
+    monkeypatch.setattr(onboarding, "ask_for", lambda permission: asked.append(permission.id))
+    monkeypatch.setattr(onboarding, "all_permissions", lambda: [fake_permission("microphone")])
+    dlg = OnboardingDialog(DummyController())
+    go_to(dlg, "microphone")
+    for _ in range(3):
+        dlg._check_mic_access()
+    go_to(dlg, "welcome")
+    go_to(dlg, "microphone")
+    assert asked == ["microphone"]
+    assert "Allow" in dlg.mic_status.text()
+    dlg.close()
+
+
+def test_a_microphone_that_will_not_open_says_why(qapp):
+    dlg = OnboardingDialog(DummyController())
+    go_to(dlg, "microphone")
+    dlg._on_mic_opened(False, "Your microphone isn't responding.")
+    assert "isn't responding" in dlg.mic_status.text()
+    dlg.close()
+
+
+def test_microphones_plugged_in_during_setup_show_up(qapp, monkeypatch):
+    from flowstate.audio.capture import InputDevice
+    found = []
+    monkeypatch.setattr(onboarding, "list_input_devices", lambda: list(found))
+    dlg = OnboardingDialog(DummyController())
+    go_to(dlg, "microphone")
+    assert dlg.mic_combo.count() == 1
+    found.append(InputDevice(1, "USB Mic", 48000.0))
+    go_to(dlg, "welcome")
+    go_to(dlg, "microphone")
+    assert dlg.mic_combo.itemText(1) == "USB Mic"
+    dlg.close()
+
+
+def fake_permission(id, granted=lambda: False, **options):
+    from flowstate.platform.permissions import Permission
+    return Permission(id=id, title=id.replace("_", " ").title(), why="", required=options.pop("required", True),
+                      check=granted, request=lambda: None, settings_url="x:y", **options)
+
+
+def permissions_page(monkeypatch, *permissions):
+    monkeypatch.setattr(onboarding.platform, "supports", lambda name: True)
+    monkeypatch.setattr(onboarding, "all_permissions", lambda: list(permissions))
+    asked = []
+    monkeypatch.setattr(onboarding, "ask_for", lambda p: asked.append(p.id) or "Switch it on")
+    dlg = OnboardingDialog(DummyController())
+    monkeypatch.setattr(dlg, "_come_back_to_front", lambda: asked.append("front"))
+    go_to(dlg, "permissions")
+    return dlg, asked
+
+
+def test_permissions_step_only_shows_what_this_mac_needs(qapp, monkeypatch):
+    needed = [False]
+    dlg, _ = permissions_page(monkeypatch, fake_permission("accessibility", lambda: True),
+                              fake_permission("input_monitoring", needed=lambda: needed[0]))
+    cards = {p.id: card for p, _s, _a, card in dlg._permission_rows}
+    assert cards["accessibility"].isVisibleTo(dlg) and not cards["input_monitoring"].isVisibleTo(dlg)
+    assert "All set" in dlg.permission_summary.text()
+    needed[0] = True
+    dlg._refresh_permissions()
+    assert cards["input_monitoring"].isVisibleTo(dlg)
+    assert "Input Monitoring" in dlg.permission_summary.text()
+    dlg.close()
+
+
+def test_screen_recording_offers_the_restart_it_needs(qapp, monkeypatch):
+    screen = fake_permission("screen_recording", required=False, needs_restart=True)
+    dlg, asked = permissions_page(monkeypatch, fake_permission("accessibility", lambda: True), screen)
+    assert not dlg.permission_restart_btn.isVisibleTo(dlg)
+    dlg._request_permission(screen)
+    dlg._refresh_permissions()
+    assert asked == ["screen_recording"]
+    assert dlg.permission_restart_btn.isVisibleTo(dlg)
+    dlg.close()
+
+
+def test_setup_continues_at_the_same_step_after_a_restart(qapp):
+    from flowstate import paths
+    first = OnboardingDialog(DummyController())
+    go_to(first, "shortcuts")
+    saved = paths.setup_progress_path().read_text()
+    first.close()
+    again = OnboardingDialog(DummyController(), resume_at=saved)
+    assert again.pages[again.stack.currentIndex()] == "shortcuts"
+    assert again._download_state == "running"  # picked up again as well
+    again.close()
+    unknown = OnboardingDialog(DummyController(), resume_at="a step from another version")
+    assert unknown.stack.currentIndex() == 0
+    unknown.close()
+
+
+def test_closing_setup_leaves_the_download_running(qapp):
+    dlg = OnboardingDialog(DummyController())
+    dlg._go_next()
+    worker = dlg.worker
+    assert dlg.preparing_models
+    finished = threading.Event()
+    worker.finished.connect(finished.set, Qt.DirectConnection)
+    dlg.reject()
+    dlg.deleteLater()
+    assert finished.wait(5)
+    assert not worker.running
 
 
 def test_mic_meter_confirms_voice(qapp):
@@ -201,7 +320,7 @@ def test_try_it_uses_real_recordings_and_reports_every_state(qapp):
     controller.signals.no_speech_detected.emit()
     assert "Didn't hear" in dlg.try_status.text()
     controller.signals.error.emit("boom")
-    assert "went wrong" in dlg.try_status.text()
+    assert "boom" in dlg.try_status.text()
     dlg.close()
 
 

@@ -3,8 +3,8 @@
 1. Welcome: what FlowState does, this computer's hardware, what will download.
 2. Microphone: pick a device, watch a live level meter, fix microphone
    permissions (Windows privacy settings, or the macOS Microphone prompt).
-   macOS only: Permissions, a checklist for Accessibility, Input
-   Monitoring and (optional) Screen Recording.
+   macOS only: Permissions, a checklist for Accessibility and (optional)
+   Screen Recording. Input Monitoring appears only if macOS insists on it.
 3. Shortcuts: see and change both hotkeys, with conflict warnings, and
    choose whether FlowState starts when you log in.
 4. Try it: one real dictation that shows the formatting.
@@ -14,17 +14,24 @@
 Models download in the background from step 1 on, so the user is never
 stuck watching a progress bar. Everything shown in the "try it" steps
 comes from a real recording through the controller.
+
+Some permissions only count after a restart, so the current step is saved
+and setup continues there (resume_at) when FlowState comes back.
 """
 
 from __future__ import annotations
 
 import logging
 import math
+import queue
 import shutil
+import sys
+import threading
 import time
 
-from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
+import numpy as np
+from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -42,8 +49,11 @@ from PySide6.QtWidgets import (
 )
 
 from .. import paths, platform
-from .fonts import make_font
+from ..audio.microphone import list_input_devices, microphone
 from ..config import ShortcutConfig
+from ..platform.permissions import all_permissions
+from .ask_permission import ask_for
+from .fonts import make_font
 from .key_recorder import KeyRecorderWidget, format_hotkey_display
 from .theme import (
     FONT_FAMILY,
@@ -84,20 +94,14 @@ def shortcut_conflict(spec: str) -> str | None:
     return KNOWN_SHORTCUT_CONFLICTS.get(_normalize_spec(spec))
 
 
-def microphone_access_blocked() -> bool:
-    """True if OS privacy settings stop FlowState using the microphone.
-
-    When blocked, every recording is silent and FlowState can only report
-    "no speech detected", so setup checks it explicitly.
-    """
+def microphone_access() -> str:
+    """"granted", "denied" or "undetermined". Without access every recording
+    is silent and FlowState could only report "no speech detected", so setup
+    checks it explicitly."""
     try:
-        return platform.adapter("system").microphone_access_blocked()
+        return platform.adapter("system").microphone_access()
     except Exception:
-        return False
-
-
-def open_microphone_privacy_settings() -> None:
-    QDesktopServices.openUrl(QUrl(platform.adapter("system").MICROPHONE_SETTINGS_URL))
+        return "granted"
 
 
 def _cpu_name() -> str:
@@ -161,8 +165,15 @@ class _PreloadWorker(QObject):
         self._hw_name = hw_name
         self._is_gpu = is_gpu
         self._cores = cores
+        self.running = False
         # Each download fills its own slice of one continuous 0-100% bar.
         self._range = (0, 100)
+
+    def start(self) -> None:
+        """A plain thread, not a QThread: it may outlive the setup window,
+        and destroying a running QThread takes the whole app down."""
+        self.running = True
+        threading.Thread(target=self.run, name="FlowStateSetupDownload", daemon=True).start()
 
     def run(self) -> None:
         try:
@@ -170,6 +181,7 @@ class _PreloadWorker(QObject):
                 for pct in (20, 45, 70, 100):
                     time.sleep(0.3)
                     self.progress.emit(pct)
+                self.running = False
                 self.finished.emit()
                 return
             self._range = (0, 45)
@@ -189,8 +201,10 @@ class _PreloadWorker(QObject):
             self.progress.emit(100)
         except Exception as exc:
             logger.error("Preload worker failed", exc_info=True)
+            self.running = False
             self.failed.emit(str(exc))
             return
+        self.running = False
         self.finished.emit()
 
     def _on_download_progress(self, pct, current_bytes=0, total_bytes=0, speed=0.0, eta=None):
@@ -234,45 +248,57 @@ class _PreloadWorker(QObject):
         )
 
 
-class _MicMonitor:
-    """Reads a microphone just to show its level; nothing is recorded."""
+class _MicMonitor(QObject):
+    """Reads a microphone just to show its level; nothing is recorded.
+    Opening one can take seconds (a Bluetooth headset), so a thread does it
+    and `opened` reports how it went: (True, "") or (False, the reason)."""
+
+    opened = Signal(bool, str)
 
     def __init__(self):
-        self._stream = None
+        super().__init__()
         self._peak = 0.0
+        self._wanted: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
 
-    def start(self, device_name: str | None) -> bool:
-        self.stop()
-        try:
-            import numpy as np
-            import sounddevice as sd
-
-            device = None
-            if device_name:
-                for index, info in enumerate(sd.query_devices()):
-                    if info["name"] == device_name and info["max_input_channels"] > 0:
-                        device = index
-                        break
-
-            def callback(indata, frames, time_info, status):
-                self._peak = max(self._peak, float(np.abs(indata).max()))
-
-            self._stream = sd.InputStream(device=device, channels=1, dtype="float32", callback=callback)
-            self._stream.start()
-            return True
-        except Exception:
-            logger.info("Microphone level monitor unavailable", exc_info=True)
-            self._stream = None
-            return False
+    def start(self, device_name: str | None) -> None:
+        self._peak = 0.0
+        self._want(("open", device_name))
 
     def stop(self) -> None:
-        if self._stream is not None:
+        if self._thread is not None:
+            self._want(("close", None))
+
+    def _want(self, request) -> None:
+        self._wanted.put(request)
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._work, name="FlowStateMicLevel", daemon=True)
+            self._thread.start()
+
+    def _work(self) -> None:
+        while True:
+            action, device_name = self._wanted.get()
+            while not self._wanted.empty():  # only the latest wish matters
+                action, device_name = self._wanted.get()
+            if action == "close":
+                microphone().close(self._on_audio)
+                continue
             try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
+                microphone().open(device_name, self._on_audio)
+                result = (True, "")
+            except Exception as exc:
+                logger.info("Microphone level monitor unavailable: %s", exc)
+                result = (False, str(exc))
+            try:
+                self.opened.emit(*result)
+            except RuntimeError:  # setup was closed meanwhile
+                microphone().close(self._on_audio)
+                return
+
+    def _on_audio(self, pcm: bytes) -> None:
+        samples = np.frombuffer(pcm, dtype=np.int16)
+        if samples.size:
+            self._peak = max(self._peak, float(np.abs(samples.astype(np.int32)).max()) / 32768.0)
 
     def take_level(self) -> float:
         """Peak since the last call, on a perceptual 0..1 scale."""
@@ -428,7 +454,7 @@ class _Status(QLabel):
 class OnboardingDialog(QDialog):
     """The single first-run window."""
 
-    def __init__(self, controller):
+    def __init__(self, controller, resume_at: str | None = None):
         super().__init__()
         self._controller = controller
         self.setWindowTitle("FlowState Setup")
@@ -448,9 +474,16 @@ class OnboardingDialog(QDialog):
         self._download_state = "idle"  # idle | running | done | failed
         self._download_mb = _missing_download_mb(controller, self.is_gpu)
         self._recording = False
-        self._thread: QThread | None = None
-        self._worker: _PreloadWorker | None = None
+        self.worker: _PreloadWorker | None = None
+        self._mic_access = "granted"
+        self._asked_for_mic = False
+        self._heard_voice = False
+        self._listening_since = 0.0
         self._mic_monitor = _MicMonitor()
+        self._mic_monitor.opened.connect(self._on_mic_opened)
+        self._mic_access_timer = QTimer(self)
+        self._mic_access_timer.setInterval(700)
+        self._mic_access_timer.timeout.connect(self._check_mic_access)
         self._meter_timer = QTimer(self)
         self._meter_timer.setInterval(50)
         self._meter_timer.timeout.connect(self._update_meter)
@@ -460,6 +493,7 @@ class OnboardingDialog(QDialog):
         self._permission_timer.setInterval(1000)
         self._permission_timer.timeout.connect(self._refresh_permissions)
         self._permission_rows: list = []
+        self._permission_hint = ""
         # Permissions the user went to System Settings for: FlowState comes
         # back to the front as soon as each one is switched on.
         self._awaiting_permissions: set[str] = set()
@@ -545,7 +579,15 @@ class OnboardingDialog(QDialog):
                 signal.connect(slot)
                 self._connections.append((signal, slot))
 
-        self._show_page(0)
+        step = self.pages.index(resume_at) if resume_at in self.pages else 0
+        if step:
+            self._start_download()  # it had been started before the restart
+        self._show_page(step)
+
+    @property
+    def preparing_models(self) -> bool:
+        """The download is still going; it continues without this window."""
+        return self.worker is not None and self.worker.running
 
     # -- Page construction ------------------------------------------------
     def _add_page(self, name: str, content: QWidget) -> None:
@@ -624,15 +666,6 @@ class OnboardingDialog(QDialog):
         self.mic_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         setup_brutalist_combobox(self.mic_combo)
         self.mic_combo.addItem("System default", None)
-        try:
-            from ..audio.devices import list_input_devices
-
-            for device in list_input_devices():
-                self.mic_combo.addItem(device.name, device.name)
-        except Exception:
-            logger.warning("Could not enumerate audio devices in onboarding", exc_info=True)
-        index = self.mic_combo.findData(cfg.general.microphone_device)
-        self.mic_combo.setCurrentIndex(index if index >= 0 else 0)
         self.mic_combo.currentIndexChanged.connect(self._on_mic_changed)
 
         self.level_meter = _LevelMeter()
@@ -640,19 +673,20 @@ class OnboardingDialog(QDialog):
         layout.addWidget(_card(self.mic_combo, self.level_meter, self.mic_status))
 
         self.mic_permission_card = QFrame()
-        self.mic_permission_card.setStyleSheet(f"QFrame {{ background: {WARN_BG}; border: 1px solid {DANGER_TEXT}; "
+        self.mic_permission_card.setObjectName("micBlocked")  # or its label gets a border too
+        self.mic_permission_card.setStyleSheet(f"QFrame#micBlocked {{ background: {WARN_BG}; border: 1px solid {DANGER_TEXT}; "
                                                "border-radius: 6px; }")
         permission = QVBoxLayout(self.mic_permission_card)
         permission.setContentsMargins(14, 12, 14, 12)
         if platform.IS_MACOS:
             permission_text = _body("<b>macOS is blocking FlowState from using the microphone.</b> "
-                                    "Turn FlowState on under Privacy & Security › Microphone, then come back here.")
+                                    "Click below and choose Allow, or switch FlowState on in the list that opens.")
         else:
             permission_text = _body("<b>Windows is blocking microphone access for desktop apps.</b> "
                                     "Turn on “Let desktop apps access your microphone”, then come back here.")
         permission_text.setStyleSheet(f"font-size: 13px; color: {DANGER_TEXT};")
-        fix_btn = QPushButton(f"Open {platform.name()} microphone settings")
-        fix_btn.clicked.connect(open_microphone_privacy_settings)
+        fix_btn = QPushButton("Turn on the microphone")
+        fix_btn.clicked.connect(self._ask_for_microphone)
         permission.addWidget(permission_text)
         permission.addWidget(fix_btn, 0, Qt.AlignLeft)
         self.mic_permission_card.hide()
@@ -661,54 +695,50 @@ class OnboardingDialog(QDialog):
         return page
 
     def _build_permissions(self) -> QWidget:
-        from ..platform.permissions import all_permissions
-
         page, layout = self._page()
         layout.addWidget(self._step_section("permissions", "Permissions"))
         layout.addWidget(_heading("Let FlowState work in other apps"))
         layout.addWidget(_body(
-            "macOS asks you to allow these once. Click <b>Allow</b>, switch FlowState on in the window that "
-            "opens, then come back. This page updates by itself.", muted=True))
+            "Click <b>Turn on</b>. FlowState is already in the list that opens: flip its switch and enter your "
+            "Mac password. This window comes back by itself.", muted=True))
         self._permission_rows = []
         for permission in all_permissions():
             if permission.id == "microphone":
                 continue  # handled on the microphone step
             status = QLabel()
-            allow = QPushButton("Allow")
+            allow = QPushButton("Turn on")
             allow.setProperty("role", "secondary")
             allow.clicked.connect(lambda _checked=False, p=permission: self._request_permission(p))
             row = QHBoxLayout()
             row.setContentsMargins(0, 0, 0, 0)
-            row.addWidget(_body(f"<b>{permission.title}</b>{'' if permission.required else ' (optional)'}"))
+            title = _body(f"<b>{permission.title}</b>")
+            title.setWordWrap(False)
+            row.addWidget(title)
             row.addWidget(status, 1)
             row.addWidget(allow, 0, Qt.AlignRight)
             holder = QWidget()
             holder.setLayout(row)
-            layout.addWidget(_card(holder, _body(permission.why, muted=True), spacing=4))
-            self._permission_rows.append((permission, status, allow))
+            card = _card(holder, _body(permission.why, muted=True), spacing=4)
+            layout.addWidget(card)
+            self._permission_rows.append((permission, status, allow, card))
         self.permission_summary = _Status()
         layout.addWidget(self.permission_summary)
-        # macOS sometimes only lets shortcuts work after a relaunch once
-        # Input Monitoring is on; offered only when that is the case.
-        self.permission_restart_btn = QPushButton("Restart FlowState to finish")
+        # Some of these only count after a restart; offered only then.
+        self.permission_restart_btn = QPushButton("Restart FlowState and continue here")
         self.permission_restart_btn.setProperty("role", "primary")
         self.permission_restart_btn.clicked.connect(self._restart_for_permissions)
         self.permission_restart_btn.hide()
         layout.addWidget(self.permission_restart_btn, 0, Qt.AlignLeft)
-        layout.addWidget(_body(
-            "Running FlowState from a terminal? macOS grants these to the terminal app instead.", muted=True))
+        if not getattr(sys, "frozen", False):
+            layout.addWidget(_body(
+                "Running FlowState from a terminal? macOS grants these to the terminal app instead.", muted=True))
         layout.addStretch(1)
         return page
 
     def _request_permission(self, permission) -> None:
         if not permission.granted():
             self._awaiting_permissions.add(permission.id)
-        try:
-            permission.request()
-        except Exception:
-            logger.warning("Could not ask for %s", permission.id, exc_info=True)
-        if not permission.granted():
-            QDesktopServices.openUrl(QUrl(permission.settings_url))
+            self._permission_hint = ask_for(permission)
         QTimer.singleShot(500, self._refresh_permissions)
 
     def _come_back_to_front(self) -> None:
@@ -726,21 +756,31 @@ class OnboardingDialog(QDialog):
             return
         missing_required = []
         just_granted = False
-        for permission, status, allow in self._permission_rows:
-            granted = permission.granted()
+        restart_for = ""
+        for permission, status, allow, card in self._permission_rows:
+            needed, granted = permission.needed(), permission.granted()
+            card.setVisible(needed)
+            if not needed:
+                continue
+            if permission.needs_restart and not granted and permission.id in self._awaiting_permissions:
+                restart_for = permission.title
             if granted and permission.id in self._awaiting_permissions:
                 self._awaiting_permissions.discard(permission.id)
                 just_granted = True
-            status.setText("  ✓ Allowed" if granted else "  · not allowed yet")
-            status.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {'#1D7A46' if granted else DANGER_TEXT};")
+            state, color = (("✓ Allowed", "#1D7A46") if granted else
+                            ("· not allowed yet", DANGER_TEXT) if permission.required else ("· optional", MUTED_TEXT))
+            status.setText(f"  {state}")
+            status.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {color};")
             allow.setVisible(not granted)
             if permission.required and not granted:
                 missing_required.append(permission.title)
         if just_granted:
+            self._permission_hint = ""
             self._come_back_to_front()
         still_blocked = False
         if missing_required:
-            self.permission_summary.set("Shortcuts and pasting need: " + ", ".join(missing_required) + ".", "warn")
+            self.permission_summary.set(self._permission_hint or "Shortcuts and pasting need "
+                                        + " and ".join(missing_required) + ".", "idle" if self._permission_hint else "warn")
         else:
             if getattr(self._controller, "shortcuts_blocked", False):
                 retry = getattr(self._controller, "retry_shortcuts", None)
@@ -748,9 +788,12 @@ class OnboardingDialog(QDialog):
             if still_blocked:
                 self.permission_summary.set("Almost done: macOS needs FlowState to restart once before shortcuts work.",
                                             "warn")
+            elif restart_for:
+                self.permission_summary.set(f"Once you've switched {restart_for} on, restart FlowState. "
+                                            "Setup continues right here.")
             else:
                 self.permission_summary.set("All set. Your shortcuts work in every app.", "good")
-        self.permission_restart_btn.setVisible(still_blocked)
+        self.permission_restart_btn.setVisible(still_blocked or (bool(restart_for) and not missing_required))
 
     def _build_shortcuts(self, cfg) -> QWidget:
         page, layout = self._page()
@@ -877,6 +920,10 @@ class OnboardingDialog(QDialog):
             self._stop_mic_monitor()
         self.stack.setCurrentIndex(index)
         name = self.pages[index]
+        try:
+            paths.setup_progress_path().write_text(name, encoding="utf-8")
+        except OSError:
+            logger.warning("Could not save the setup step", exc_info=True)
         self.back_btn.setVisible(index > 0)
         self.skip_btn.setVisible(name == "welcome")
         visible_steps = len(self.pages) - 2
@@ -894,6 +941,7 @@ class OnboardingDialog(QDialog):
             labels["capture"] = "Next" if self.capture_result.toPlainText() else "Skip this step"
         self.next_btn.setText(labels[name])
         if name == "microphone":
+            self._fill_mic_list()
             self._start_mic_monitor()
         if name == "permissions":
             self._refresh_permissions()
@@ -902,8 +950,13 @@ class OnboardingDialog(QDialog):
             self._permission_timer.stop()
         if name in ("try", "capture"):
             self._refresh_try_state()
+        if self._download_state == "done":
+            self.download_strip.hide()  # said once; the later steps need the room
         if name == "finish":
-            self.next_btn.setEnabled(not self._analytics_available or self.consent is not None)
+            choice_needed = self._analytics_available and self.consent is None
+            self.next_btn.setEnabled(not choice_needed)
+            if choice_needed:
+                self.step_label.setText("Pick one of the two to finish")
         else:
             self.next_btn.setEnabled(True)
 
@@ -952,9 +1005,7 @@ class OnboardingDialog(QDialog):
                 pass
         self._connections = []
         if self._recording:
-            stop = getattr(self._controller, "stop_recording", None)
-            if stop is not None:
-                stop()
+            self._controller.request_stop()
         super().done(result)
 
     def paintEvent(self, event):
@@ -977,18 +1028,13 @@ class OnboardingDialog(QDialog):
         self.progress.setValue(0)
         self.download_label.setText("Preparing models…")
         self.download_detail.setText("")
-        self._thread = QThread()
-        self._worker = _PreloadWorker(self._controller, self.hw_name, self.is_gpu, self.cores)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.status.connect(self.download_label.setText)
-        self._worker.telemetry.connect(self.download_detail.setText)
-        self._worker.progress.connect(self.progress.setValue)
-        self._worker.finished.connect(self._on_finished)
-        self._worker.failed.connect(self._on_failed)
-        self._worker.finished.connect(self._thread.quit)
-        self._worker.failed.connect(self._thread.quit)
-        self._thread.start()
+        self.worker = _PreloadWorker(self._controller, self.hw_name, self.is_gpu, self.cores)
+        self.worker.status.connect(self.download_label.setText)
+        self.worker.telemetry.connect(self.download_detail.setText)
+        self.worker.progress.connect(self.progress.setValue)
+        self.worker.finished.connect(self._on_finished)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.start()
 
     def _on_finished(self) -> None:
         self.models_ready = True
@@ -1013,56 +1059,84 @@ class OnboardingDialog(QDialog):
 
     # -- Microphone -----------------------------------------------------------
     def _start_mic_monitor(self) -> None:
-        if microphone_access_blocked():
-            self.mic_permission_card.show()
-            self.mic_status.set("")
+        self._mic_access = microphone_access()
+        self.mic_permission_card.setVisible(self._mic_access == "denied")
+        if self._mic_access != "granted":
+            # Wait for the user's answer; _check_mic_access continues then.
+            self.mic_status.set("" if self._mic_access == "denied" else
+                                f"Click Allow in the {platform.name()} message so FlowState can hear you.")
+            if self._mic_access == "undetermined" and not self._asked_for_mic:
+                self._asked_for_mic = True
+                self._ask_for_microphone()
+            self._mic_access_timer.start()
             return
-        self.mic_permission_card.hide()
-        if platform.IS_MACOS:
-            # Opening the microphone before macOS has asked the user would
-            # block this window until they answer, so ask first and wait.
-            from ..platform.macos import permissions as mac_permissions
+        self._mic_access_timer.stop()
+        self.mic_status.set("Opening your microphone…")
+        self._mic_monitor.start(self.mic_combo.currentData())
 
-            if mac_permissions.microphone_status() == "undetermined":
-                mac_permissions.request_microphone()
-                self.mic_status.set("Click Allow in the macOS prompt so FlowState can hear you…", "idle")
-                QTimer.singleShot(1000, self._retry_mic_monitor)
-                return
-        if self._mic_monitor.start(self.mic_combo.currentData()):
-            self.mic_status.set("Listening to this microphone…", "idle")
-            self._heard_voice = False
-            self._meter_timer.start()
-        else:
-            self.mic_status.set("This microphone couldn't be opened. Try another one.", "warn")
+    def _ask_for_microphone(self) -> None:
+        for permission in all_permissions():
+            if permission.id == "microphone":
+                ask_for(permission)
 
-    def _retry_mic_monitor(self) -> None:
-        if self.pages[self.stack.currentIndex()] == "microphone":
-            self._start_mic_monitor()
+    def _check_mic_access(self) -> None:
+        if microphone_access() == self._mic_access:
+            return
+        if self._mic_access == "denied":
+            self._come_back_to_front()  # they were in System Settings
+        self._start_mic_monitor()
+
+    def _on_mic_opened(self, ok: bool, problem: str) -> None:
+        if self.pages[self.stack.currentIndex()] != "microphone":
+            return
+        if not ok:
+            self.mic_status.set(problem or "This microphone couldn't be opened. Try another one.", "warn")
+            return
+        self._heard_voice = False
+        self._listening_since = time.monotonic()
+        self.mic_status.set("Listening. Say a few words…")
+        self._meter_timer.start()
 
     def _stop_mic_monitor(self) -> None:
+        self._mic_access_timer.stop()
         self._meter_timer.stop()
         self._mic_monitor.stop()
-        if hasattr(self, "level_meter"):
-            self.level_meter.set_level(0.0)
+        self.level_meter.set_level(0.0)
 
     def _update_meter(self) -> None:
         level = self._mic_monitor.take_level()
         self.level_meter.set_level(level)
-        if level > 0.35 and not getattr(self, "_heard_voice", False):
+        if self._heard_voice:
+            return
+        if level > 0.35:
             self._heard_voice = True
             self.mic_status.set("Your microphone works.", "good")
+        elif time.monotonic() - self._listening_since > 8:
+            self.mic_status.set("Nothing heard yet. Speak a little louder, or pick another microphone above.")
+
+    def _fill_mic_list(self) -> None:
+        """Read again whenever the step opens, so a microphone plugged in
+        during setup shows up."""
+        chosen = self._controller.config_store.config.general.microphone_device
+        self.mic_combo.blockSignals(True)
+        self.mic_combo.clear()
+        self.mic_combo.addItem("System default", None)
+        try:
+            for device in list_input_devices():
+                self.mic_combo.addItem(device.name, device.name)
+        except Exception:
+            logger.warning("Could not enumerate audio devices in onboarding", exc_info=True)
+        self.mic_combo.setCurrentIndex(max(0, self.mic_combo.findData(chosen)))
+        self.mic_combo.blockSignals(False)
 
     def _on_mic_changed(self) -> None:
         new_mic = self.mic_combo.currentData()
         self._controller.config_store.config.general.microphone_device = new_mic
         self._controller.config_store.save()
-        self._stop_mic_monitor()
-        if hasattr(self._controller, "switch_microphone"):
-            self._controller.switch_microphone(new_mic)
-        elif hasattr(self._controller, "apply_config_change"):
-            self._controller.apply_config_change()
+        self._controller.switch_microphone(new_mic)
         logger.info("Microphone updated in onboarding: %r", new_mic)
         if self.pages[self.stack.currentIndex()] == "microphone":
+            self._meter_timer.stop()
             self._start_mic_monitor()
 
     # -- Shortcuts --------------------------------------------------------------
@@ -1127,19 +1201,13 @@ class OnboardingDialog(QDialog):
         return None
 
     def _hold_to_talk_pressed(self) -> None:
-        start = getattr(self._controller, "start_recording", None)
-        if start is not None:
-            start(mode="ptt")
+        self._controller.request_start("ptt")
 
     def _hold_to_talk_released(self) -> None:
-        stop = getattr(self._controller, "stop_recording", None)
-        if stop is not None:
-            stop()
+        self._controller.request_stop()
 
     def _toggle_recording(self) -> None:
-        toggle = getattr(self._controller, "toggle_recording", None)
-        if toggle is not None:
-            toggle()
+        self._controller.request_toggle()
 
     def _set_recording(self, recording: bool) -> None:
         self._recording = recording
@@ -1176,11 +1244,11 @@ class OnboardingDialog(QDialog):
         if current:
             current[0].set("Didn't hear anything. Check your microphone (step 1) and try again.", "warn")
 
-    def _on_error(self, _message: str) -> None:
+    def _on_error(self, message: str) -> None:
         self._set_recording(False)
         current = self._current_try()
         if current:
-            current[0].set("Something went wrong. Try again.", "warn")
+            current[0].set(f"That didn't work: {message}" if message else "Something went wrong. Try again.", "warn")
 
     # -- Consent ---------------------------------------------------------------------
     def _choose_consent(self, share: bool) -> None:
@@ -1192,4 +1260,5 @@ class OnboardingDialog(QDialog):
             button.style().unpolish(button)
             button.style().polish(button)
         if self.pages[self.stack.currentIndex()] == "finish":
+            self.step_label.setText("")
             self.next_btn.setEnabled(True)

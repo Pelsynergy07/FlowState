@@ -125,9 +125,10 @@ def _make_dock_presence():
     return DockPresence
 
 
-def acquire_single_instance_lock():
+def acquire_single_instance_lock(wait_seconds: float = 0.0):
     """A lock file in FlowState's data folder. Stale locks from a crash are
-    detected by Qt (dead PID) and taken over."""
+    detected by Qt (dead PID) and taken over. wait_seconds gives a FlowState
+    that is still quitting time to let go."""
     global _lock
     from PySide6.QtCore import QLockFile
 
@@ -135,7 +136,7 @@ def acquire_single_instance_lock():
 
     lock = QLockFile(str(paths.app_data_dir() / "flowstate.lock"))
     lock.setStaleLockTime(0)
-    if not lock.tryLock(200):
+    if not lock.tryLock(max(200, int(wait_seconds * 1000))):
         return None
     _lock = lock
     return lock
@@ -147,7 +148,7 @@ def allow_other_instance_to_take_focus() -> None:
 
 def _launch_arguments(autostart: bool) -> list[str]:
     bundle = app_bundle()
-    extra = ["--autostart"] if autostart else []
+    extra = ["--autostart"] if autostart else ["--relaunched"]
     if bundle is not None:
         return ["/usr/bin/open", "-a", str(bundle), "--args", *extra]
     return [sys.executable, "-m", "flowstate", *extra]
@@ -188,14 +189,14 @@ def launch_at_login_enabled() -> bool:
 
 
 def spawn_relaunch() -> None:
-    """Starts a new FlowState a moment after this process exits."""
+    """Starts a new FlowState, which waits for this process to exit."""
     args = " ".join(shlex.quote(part) for part in _launch_arguments(autostart=False))
     if app_bundle() is not None:
         args = args.replace("/usr/bin/open -a", "/usr/bin/open -n -a", 1)
     env = os.environ.copy()
     if app_bundle() is None:
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
-    subprocess.Popen(["/bin/sh", "-c", f"sleep 1; {args}"], start_new_session=True, close_fds=True, env=env)
+    subprocess.Popen(["/bin/sh", "-c", f"sleep 0.3; {args}"], start_new_session=True, close_fds=True, env=env)
 
 
 def _tone_wav(frequency: int, duration_ms: int, volume: float = 0.25) -> bytes:
@@ -233,13 +234,27 @@ def play_tone(frequency: int, duration_ms: int) -> None:
         logger.debug("Sound cue failed to play", exc_info=True)
 
 
-def microphone_access_blocked() -> bool:
+def microphone_access() -> str:
+    """"granted", "denied", or "undetermined" (macOS has not asked yet)."""
     from . import permissions
 
-    return permissions.microphone_status() == "denied"
+    return permissions.microphone_status()
 
 
-MICROPHONE_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+def microphone_problem() -> str | None:
+    """Why recording can't start, for the user, or None. Checked before the
+    microphone is opened: without access macOS records silence, and while its
+    question is on screen it may not answer at all."""
+    from . import permissions
+
+    status = permissions.microphone_status()
+    if status == "granted":
+        return None
+    if status == "undetermined":
+        permissions.request_microphone()
+        return "macOS is asking whether FlowState may use the microphone. Choose Allow, then dictate again."
+    return ("FlowState isn't allowed to use the microphone. Turn it on in System Settings > "
+            "Privacy & Security > Microphone.")
 
 
 def cpu_name() -> str:

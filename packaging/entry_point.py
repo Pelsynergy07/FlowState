@@ -9,6 +9,13 @@ calls into it, exactly like `python -m flowstate` would.
 import os
 import sys
 
+# FlowState's microphone process (audio/mic_worker.py) is this same program.
+# First, so it loads neither Qt nor the models: it starts in a moment and
+# takes a few megabytes.
+if "--microphone" in sys.argv[1:2]:
+    from flowstate.audio.mic_worker import main as microphone_main
+    sys.exit(microphone_main())
+
 # The packaged build is windowed (flowstate.spec sets console=False), so
 # there is no console attached and sys.stdout/stderr are literally None
 # -- not a stream that discards writes, None itself. Any library that
@@ -62,6 +69,17 @@ if "--verify-runtime" in sys.argv:
     import flowstate.app  # noqa: F401  (pulls in the whole recording flow)
     for part in ("keyboard", "mouse", "clipboard", "focus", "window", "system"):
         fs_platform.adapter(part)
+    # The microphone process must start from the frozen app and answer.
+    if fs_platform.supports("microphone_process"):
+        import subprocess
+        from flowstate.audio.microphone import worker_command
+        command, env = worker_command()
+        worker = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        worker.stdin.write(b'{"id": 1, "cmd": "devices"}\n')
+        worker.stdin.flush()
+        assert worker.stdout.read(1) == b"J"
+        worker.stdin.close()
+        assert worker.wait(timeout=10) == 0
     from flowstate import __version__
     (root / "runtime-check.json").write_text(json.dumps({"version": __version__, "qt": qVersion(),
                                                       "tabs": window.tabs.count(), "local_stats": True}), encoding="utf-8")

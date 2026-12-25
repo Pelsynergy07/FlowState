@@ -9,6 +9,7 @@ the hook can never fire during ordinary mouse use.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Callable
 
@@ -23,6 +24,7 @@ class GestureMouseHook:
         self._on_circle = on_circle
         self._detector = CircleGestureDetector(sensitivity=sensitivity or Sensitivity())
         self._hook = None
+        self._capture_thread: threading.Thread | None = None
 
     def _on_move(self, x: int, y: int) -> None:
         try:
@@ -31,8 +33,17 @@ class GestureMouseHook:
             logger.warning("Gesture detector raised on a move event; ignoring", exc_info=True)
             return
         if result is not None:
-            cx, cy = result
+            # The system may be waiting on this hook for every mouse move, so
+            # the screenshot is taken elsewhere.
+            self._capture_thread = threading.Thread(target=self._report_circle, args=result,
+                                                    name="FlowStateCircleCapture", daemon=True)
+            self._capture_thread.start()
+
+    def _report_circle(self, cx: float, cy: float) -> None:
+        try:
             self._on_circle(cx, cy)
+        except Exception:
+            logger.warning("Circle-capture callback raised", exc_info=True)
 
     def start(self) -> None:
         self._detector.reset()
@@ -44,3 +55,5 @@ class GestureMouseHook:
         if self._hook is not None:
             self._hook.stop()
             self._hook = None
+        if self._capture_thread is not None:
+            self._capture_thread.join(timeout=2)

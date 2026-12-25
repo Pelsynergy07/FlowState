@@ -130,3 +130,6 @@ class DragCaptureHook:
             self._hook.stop()
             self._hook = None
         self._drag_start = None
+        # A box drawn just before the user stopped talking still counts.
+        if self._capture_thread is not None:
+            self._capture_thread.join(timeout=2)

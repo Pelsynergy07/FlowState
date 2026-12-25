@@ -1,10 +1,9 @@
-import queue
 import wave
 from unittest.mock import MagicMock
 
 import numpy as np
 
-from flowstate.audio.recorder import Recorder
+from flowstate.audio.buffer import PcmBuffer
 from flowstate.streaming import StreamingDictation
 
 
@@ -71,21 +70,18 @@ def test_failed_live_window_recovers_full_audio_not_partial_prefix(tmp_path):
 
 
 def test_audio_snapshot_does_not_consume_or_change_full_recording(tmp_path):
-    recorder = Recorder.__new__(Recorder)
-    recorder._queue = queue.Queue()
-    recorder._samplerate = 10
-    recorder._stream = None
+    buffer = PcmBuffer(samplerate=10)
     original = np.arange(100, dtype=np.int16).reshape(-1, 1)
     for chunk in np.array_split(original, 5):
-        recorder._queue.put(chunk)
-    window, rate = recorder.snapshot_audio(1.5, 7.5)
+        buffer.append(chunk.tobytes())
+    window, rate = buffer.snapshot_audio(1.5, 7.5)
     assert rate == 10
     np.testing.assert_array_equal(window, original[15:75])
-    assert recorder._queue.qsize() == 5
-    path = tmp_path / "audio.wav"
-    recorder.stop_and_save(path)
+    buffer.append(b"\x01\x00")  # still growing after a snapshot was taken
+    assert len(buffer) == 101
+    path = buffer.save(tmp_path / "audio.wav")
     with wave.open(str(path)) as wav:
-        assert wav.readframes(wav.getnframes()) == original.tobytes()
+        assert wav.readframes(100) == original.tobytes()
 
 
 def test_short_audio_gets_whole_message_budget_without_model_loading(tmp_path):

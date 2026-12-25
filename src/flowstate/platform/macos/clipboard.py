@@ -17,6 +17,12 @@ logger = logging.getLogger("flowstate.inject")
 # contents too early pastes those instead.
 PASTE_SETTLE_SECONDS = 0.35
 
+# Putting back what the user had copied means reading all of it first, and
+# the app that owns it may have to produce each format on demand. Contents
+# beyond this are left out rather than holding up the paste.
+SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
+SNAPSHOT_MAX_SECONDS = 1.0
+
 
 class _Snapshot:
     """Every item and type on the pasteboard, plus the change count at which
@@ -37,12 +43,17 @@ def save_clipboard() -> _Snapshot | None:
     try:
         board = _pasteboard()
         items = []
+        size, deadline = 0, time.monotonic() + SNAPSHOT_MAX_SECONDS
         for item in board.pasteboardItems() or []:
             data = {}
             for kind in item.types() or []:
+                if size > SNAPSHOT_MAX_BYTES or time.monotonic() > deadline:
+                    logger.info("The clipboard is too large to put back completely")
+                    break
                 payload = item.dataForType_(kind)
                 if payload is not None:
                     data[str(kind)] = payload
+                    size += len(payload)
             if data:
                 items.append(data)
         return _Snapshot(items) if items else None
