@@ -9,10 +9,12 @@
 # Requirements: Apple silicon, macOS 14+, Xcode Command Line Tools (Swift 6),
 # and the project's .venv with requirements-macos.txt installed.
 #
-# Signing: set FLOWSTATE_SIGN_IDENTITY to a "Developer ID Application: ..."
-# identity to sign for distribution (then notarize the dmg with
-# `xcrun notarytool`). Without it the app is signed ad hoc, which runs on
-# this Mac; other Macs need right-click > Open the first time.
+# Signing: uses FlowState's own certificate (packaging/macos_signing.sh), so
+# macOS keeps people's permissions when they update. Set
+# FLOWSTATE_SIGN_IDENTITY to use another identity, such as a "Developer ID
+# Application: ..." one (then notarize the dmg with `xcrun notarytool`).
+# With neither, the app is signed ad hoc: fine for trying it on this Mac, but
+# never release that, because everyone would lose their permissions.
 
 set -euo pipefail
 
@@ -23,7 +25,18 @@ HELPER_DIR="$PROJECT_ROOT/native/macos/FlowStateParakeet"
 DIST="$PACKAGING_DIR/dist"
 OUT="$PACKAGING_DIR/dist_macos"
 APP="$DIST/FlowState.app"
-IDENTITY="${FLOWSTATE_SIGN_IDENTITY:--}"
+KEYCHAIN="$HOME/Library/Keychains/flowstate-signing.keychain-db"
+KEYCHAIN_ARGS=()
+if [ -n "${FLOWSTATE_SIGN_IDENTITY:-}" ]; then
+  IDENTITY="$FLOWSTATE_SIGN_IDENTITY"
+elif [ -e "$KEYCHAIN" ]; then
+  IDENTITY="$(bash "$PACKAGING_DIR/macos_signing.sh" unlock)"
+  [ -n "$IDENTITY" ] || { echo "FlowState's signing certificate could not be read." >&2; exit 1; }
+  KEYCHAIN_ARGS=(--keychain "$KEYCHAIN")
+else
+  IDENTITY="-"
+  echo "WARNING: no signing certificate, signing ad hoc. Do not release this build." >&2
+fi
 
 if [ "$(uname -m)" != "arm64" ]; then
   echo "FlowState for macOS is built on Apple silicon." >&2
@@ -46,8 +59,10 @@ mkdir -p "$APP/Contents/Helpers"
 # Only the executable: FluidAudio's resource bundle holds text-to-speech
 # data that speech recognition never reads (and isn't a signable bundle).
 cp "$HELPER_BUILD/FlowStateParakeet" "$APP/Contents/Helpers/"
-codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$APP/Contents/Helpers/FlowStateParakeet"
-codesign --force --deep --options runtime --timestamp=none \
+# (The odd expansion is for macOS's bash 3.2, where an empty array is "unbound".)
+codesign --force --options runtime --timestamp=none ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} \
+  --sign "$IDENTITY" "$APP/Contents/Helpers/FlowStateParakeet"
+codesign --force --deep --options runtime --timestamp=none ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} \
   --entitlements "$PACKAGING_DIR/macos_entitlements.plist" --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
 
